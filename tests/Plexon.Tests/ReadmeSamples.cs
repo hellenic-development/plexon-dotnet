@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Plexon.Tests;
 
@@ -221,20 +222,34 @@ internal static class ReadmeSamples
         var data = output.StructuredContent;         // the same answer as JSON, or null
     }
 
-    // Structured output and ToolChoice.None.
-    private static async Task StructuredOutput(Account account, CancellationToken ct)
+    // Answering in a JSON schema.
+    private static async Task StructuredOutput(Account account, Conversation conversation, CancellationToken ct)
     {
         using var doc = JsonDocument.Parse("""
-            {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+            {"type":"object","properties":{"status":{"type":"string"},"eta_days":{"type":"integer"}},"required":["status","eta_days"],"additionalProperties":false}
             """);
-        var schema = doc.RootElement.Clone();
-
-        var resp = await account.ChatAsync(new ChatRequest
+        var request = new ChatRequest
         {
-            Messages = [Message.UserText("Which city is the capital of Greece?")],
-            ResponseFormat = ResponseFormat.JsonSchema("answer", schema),
-        }, ct);
-        using var answer = JsonDocument.Parse(resp.Response); // nobody checked it against the schema, so you do
+            Messages = conversation.GetMessages(),
+            ResponseFormat = ResponseFormat.JsonSchema("order_status", doc.RootElement.Clone()), // strict: false for a looser match
+        };
+
+        ChatResponse resp;
+        try
+        {
+            resp = await account.ChatAsync(request, ct);
+        }
+        catch (PlexonSchemaMismatchException e)
+        {
+            // e.Response: served and charged, but not a match.
+            foreach (var p in e.Problems)
+            {
+                Console.Error.WriteLine($"schema: {p}"); // e.g. (root): missing required property "eta_days"
+            }
+            // One more try is a second charged call. Your choice.
+            resp = await account.ChatAsync(e.BuildRepairRequest(request), ct);
+        }
+        var status = resp.Deserialize(MyContext.Default.OrderStatus);
     }
 
     private static ChatRequest NoToolThisTurn(Tool tool) => new()
@@ -325,5 +340,31 @@ internal static class ReadmeSamples
             HttpMessageHandler = myHandler,           // or HttpClient = myClient, not both
         });
     }
+
+    // Text from a document or a picture.
+    private static async Task TextFromADocument(Account account, CancellationToken ct)
+    {
+        var data = await File.ReadAllBytesAsync("lab-report.pdf", ct);
+        try
+        {
+            var doc = await account.OcrAsync(new OcrRequest { File = data, FileName = "lab-report.pdf", MaxChars = 20000 }, ct);
+            Console.WriteLine($"{doc.PageCount} pages");
+            Console.WriteLine(doc.Text);
+        }
+        catch (PlexonToolException e)
+        {
+            Console.WriteLine($"The file could not be read: {e.Message}"); // nothing was charged
+        }
+    }
 }
+
+// Answering in a JSON schema: the types of the decode sample (outside the class ReadmeSamples).
+internal sealed class OrderStatus
+{
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("eta_days")] public int EtaDays { get; set; }
+}
+
+[JsonSerializable(typeof(OrderStatus))]
+internal sealed partial class MyContext : JsonSerializerContext;
 #pragma warning restore IDE0059, IDE0051, IDE0060, CS0168, CS0219

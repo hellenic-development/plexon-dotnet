@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Plexon;
 
@@ -434,6 +435,133 @@ public sealed class PlexonWrongKeyException : InvalidOperationException
         : base("plexon: this call needs the other kind of key: " + message)
     {
     }
+}
+
+/// <summary>
+/// One place where a JSON document does not match its schema.
+/// <see cref="ToString"/> answers it as <c>&lt;path&gt;: &lt;message&gt;</c>, with the whole document
+/// written <c>(root)</c>.
+/// </summary>
+public sealed record SchemaProblem
+{
+    /// <summary>The JSON Pointer of the place in the document, empty for the whole document.</summary>
+    [JsonPropertyName("path")]
+    public string Path { get; init; } = "";
+
+    /// <summary>The schema keyword whose rule failed, empty when the text is not a JSON document at all.</summary>
+    [JsonPropertyName("keyword")]
+    public string Keyword { get; init; } = "";
+
+    /// <summary>What is wrong, in plain words.</summary>
+    [JsonPropertyName("message")]
+    public string Message { get; init; } = "";
+
+    /// <summary>Answers the problem as <c>&lt;path&gt;: &lt;message&gt;</c>, with the whole document written <c>(root)</c>.</summary>
+    public override string ToString() => (Path.Length == 0 ? "(root)" : Path) + ": " + Message;
+}
+
+/// <summary>
+/// A JSON document that does not match its schema. From a chat call it is thrown after the call was
+/// served and charged, so <see cref="Response"/> still holds the answer, its usage and its charge:
+/// yours to log, show or repair. It is not a <see cref="PlexonException"/>, because the server did
+/// not refuse anything.
+/// </summary>
+public sealed class PlexonSchemaMismatchException : Exception
+{
+    /// <summary>The start of <see cref="Exception.Message"/>, before the problems.</summary>
+    internal const string Text = "plexon: the JSON document does not match its schema";
+
+    /// <summary>
+    /// Builds a mismatch, for your own tests of a repair path. The library throws one itself after a
+    /// check. The problems are copied, so a later change to <paramref name="problems"/> does not show.
+    /// </summary>
+    /// <param name="response">The answer that did not match, or null for a tool call's arguments.</param>
+    /// <param name="problems">The places that do not match: at least one.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="problems"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="problems"/> is empty.</exception>
+    public PlexonSchemaMismatchException(ChatResponse? response, IReadOnlyList<SchemaProblem> problems)
+        : this(response, Copy(problems))
+    {
+    }
+
+    private PlexonSchemaMismatchException(ChatResponse? response, SchemaProblem[] problems)
+        : base(Text + ": " + string.Join<SchemaProblem>("; ", problems))
+    {
+        Response = response;
+        Problems = Array.AsReadOnly(problems);
+    }
+
+    private static SchemaProblem[] Copy(IReadOnlyList<SchemaProblem> problems)
+    {
+        ArgumentNullException.ThrowIfNull(problems);
+        if (problems.Count == 0)
+        {
+            throw new ArgumentException("plexon: a schema mismatch needs at least one problem", nameof(problems));
+        }
+        return [.. problems];
+    }
+
+    /// <summary>
+    /// The answer that was served and charged, with <see cref="ChatResponse.Response"/> as the
+    /// library read it. Null when the exception comes from <see cref="ToolCall.CheckArguments"/>.
+    /// </summary>
+    public ChatResponse? Response { get; }
+
+    /// <summary>The places that do not match, at least one. The check stops counting at 10, so one from the library holds at most 10.</summary>
+    public IReadOnlyList<SchemaProblem> Problems { get; }
+
+    /// <summary>
+    /// Builds a new request that asks the model to answer again: the messages of
+    /// <paramref name="request"/>, then the answer that did not match as an assistant message (left
+    /// out when there is none or its text is empty), then one user message that names every problem
+    /// and asks for the JSON document alone. Every other setting is carried over, the same
+    /// <see cref="ResponseFormat"/> included, and <paramref name="request"/> is not changed.
+    /// <para>
+    /// The library sends nothing. Sending the repair request is a second call, charged like the
+    /// first, and the choice is yours. An empty answer, or one of white space only, is the case it
+    /// is made for.
+    /// </para>
+    /// </summary>
+    /// <param name="request">The request whose answer did not match.</param>
+    public ChatRequest BuildRepairRequest(ChatRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var messages = new List<Plexon.Message>((request.Messages?.Count ?? 0) + 2);
+        messages.AddRange(request.Messages ?? []);
+        if (Response is { Response.Length: > 0 })
+        {
+            messages.Add(Plexon.Message.AssistantText(Response.Response));
+        }
+        messages.Add(Plexon.Message.UserText(SchemaDocument.RepairText(Problems)));
+        return request.CopyWith(messages);
+    }
+}
+
+/// <summary>
+/// A schema the library's check cannot read: it uses a JSON Schema keyword the check does not cover,
+/// a <c>$ref</c> that leaves the schema or loops, or a malformed value. Thrown by
+/// <see cref="ResponseFormat.JsonSchema"/> before any request is sent (pass <c>skipCheck: true</c> to
+/// send such a schema as written), by <see cref="ChatResponse.CheckFormat"/>, and by
+/// <see cref="ToolCall.CheckArguments"/>.
+/// </summary>
+public sealed class PlexonUnsupportedSchemaException : ArgumentException
+{
+    internal PlexonUnsupportedSchemaException(string message, string reason, string paramName)
+        : base(message, paramName) => Reason = reason;
+
+    /// <summary>
+    /// What the check could not read, such as
+    /// <c>schema keyword "pattern" at /properties/code/pattern is not supported by the check</c>.
+    /// </summary>
+    public string Reason { get; }
+
+    /// <summary>The refusal of a response format's schema.</summary>
+    internal static PlexonUnsupportedSchemaException ForFormat(string reason) =>
+        new($"{ResponseFormat.InvalidSentence}: {reason}; set SkipCheck to send the schema as written", reason, "schema");
+
+    /// <summary>The refusal of a tool's input schema.</summary>
+    internal static PlexonUnsupportedSchemaException ForTool(string toolName, string reason) =>
+        new($"plexon: tool \"{toolName}\": {reason}", reason, "tool");
 }
 
 /// <summary>Reads the server's error bodies and error events into a <see cref="PlexonException"/>.</summary>

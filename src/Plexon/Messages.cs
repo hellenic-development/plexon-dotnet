@@ -312,6 +312,39 @@ public sealed record ToolCall
         return doc.RootElement.Clone();
     }
 
+    /// <summary>
+    /// Checks the call's arguments against <paramref name="tool"/>'s <see cref="Tool.InputSchema"/>.
+    /// Arguments that are empty, or hold only space, tab, CR and LF, are read as <c>{}</c>. That is
+    /// narrower than <see cref="DecodeArguments{T}"/>, which reads arguments of any white space as
+    /// <c>{}</c>. No marker or code fence is taken off. Nothing calls it for you, and a tool whose schema it cannot read is
+    /// still sent with a chat call.
+    /// </summary>
+    /// <param name="tool">The tool the call names.</param>
+    /// <exception cref="PlexonSchemaMismatchException">The arguments do not match; its <see cref="PlexonSchemaMismatchException.Response"/> is null.</exception>
+    /// <exception cref="PlexonUnsupportedSchemaException">The check cannot read the tool's schema, or the schema is not a JSON object.</exception>
+    public void CheckArguments(Tool tool)
+    {
+        ArgumentNullException.ThrowIfNull(tool);
+        CompiledSchema schema;
+        try
+        {
+            if (tool.InputSchema.ValueKind != JsonValueKind.Object)
+            {
+                throw SchemaRefusedException.NotSchema("");
+            }
+            schema = CompiledSchema.Compile(tool.InputSchema);
+        }
+        catch (SchemaRefusedException e)
+        {
+            throw PlexonUnsupportedSchemaException.ForTool(tool.Name, e.Message);
+        }
+        var args = SchemaDocument.TrimAscii(Function.Arguments);
+        if (schema.Check(args.Length == 0 ? "{}" : args) is { Count: > 0 } problems)
+        {
+            throw new PlexonSchemaMismatchException(null, problems);
+        }
+    }
+
     private string ArgumentsOrEmpty() =>
         string.IsNullOrWhiteSpace(Function.Arguments) ? "{}" : Function.Arguments;
 }

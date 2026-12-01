@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Plexon;
 
@@ -274,29 +275,51 @@ public sealed record PromptTokensDetails
 
 /// <summary>
 /// <para>
-/// Asks for the answer as a JSON document that follows a JSON Schema (<c>response_format</c>). The
-/// document is the ordinary reply, in <see cref="ChatResponse.Response"/> or in
-/// <see cref="ChatEventType.Content"/> events on a stream. The library does not parse it and the
-/// server does not check it against the schema, so parse it and check it yourself. On a call that
-/// is not streamed the server takes off a leading <c>&lt;final&gt;</c> marker and a code fence
-/// around the document; on a stream the text comes as the model writes it, so strip a fence
-/// yourself.
+/// Asks for the answer as a JSON document that follows a JSON Schema (<c>response_format</c>). Build
+/// one with <see cref="JsonSchema"/>.
+/// </para>
+/// <para>
+/// The server asks the model behind the call for a document of your schema. In every measurement so
+/// far the answer matched, but nothing guarantees it: the schema is followed on a best effort, and
+/// the server does not check the answer. The library does. <see cref="JsonSchema"/> compiles the
+/// schema, and a schema with a keyword the check cannot read is refused with
+/// <see cref="PlexonUnsupportedSchemaException"/> before anything is sent (pass
+/// <c>skipCheck: true</c> to send it as written). After the answer, <see cref="Account.ChatAsync"/>
+/// and <see cref="ChatStream.CollectAsync"/> take off a leading <c>&lt;final&gt;</c> marker and one
+/// code fence, check the document and, when it does not match, throw
+/// <see cref="PlexonSchemaMismatchException"/>, which still holds the response and lists the
+/// problems. The library never sends a second call:
+/// <see cref="PlexonSchemaMismatchException.BuildRepairRequest"/> builds one for you to send.
+/// </para>
+/// <para>
+/// The document arrives as the ordinary reply text (<see cref="ChatResponse.Response"/>,
+/// <see cref="ChatEventType.Content"/> events on a stream). On a call that is not streamed the server
+/// takes off the marker and a code fence itself. On a stream the library cuts the leading
+/// end-of-answer marker from the events and from <see cref="ChatStream.GetResponse"/>; the rest comes
+/// as the model writes it, a fence included, and the events are not checked.
 /// </para>
 /// <para>
 /// The server serves a format when the model behind the call can follow one, and refuses it with
-/// <see cref="ErrorKey.ResponseFormatUnsupported"/> (400) otherwise, before anything is spent, never
-/// answering in free text. Some models follow a format alone and not beside
+/// <see cref="ErrorKey.ResponseFormatUnsupported"/> (400) otherwise, before anything is spent, rather
+/// than answering without the format. Some models follow a format alone and not beside
 /// <see cref="ChatRequest.Tools"/>. The server also refuses, with <see cref="ErrorKey.ValidationError"/>,
 /// a format sent with <see cref="ChatRequest.WebTools"/> or on a <see cref="Mode.Summarizer"/> call.
 /// </para>
+/// <para>A format never changes once made, so one value can serve any number of calls at once.</para>
 /// </summary>
 public sealed class ResponseFormat
 {
-    private ResponseFormat(string name, JsonElement schema, bool strict)
+    // The compiled schema. Set in the factory unless SkipCheck; with SkipCheck, compiled on the first
+    // CheckFormat and kept. A compile that fails is not kept, so it throws every time.
+    private CompiledSchema? _compiled;
+
+    private ResponseFormat(string name, JsonElement schema, bool strict, bool skipCheck, CompiledSchema? compiled)
     {
         Name = name;
         Schema = schema;
         Strict = strict;
+        SkipCheck = skipCheck;
+        _compiled = compiled;
     }
 
     /// <summary><c>json_schema</c>, the one kind there is.</summary>
@@ -312,27 +335,72 @@ public sealed class ResponseFormat
     public bool Strict { get; }
 
     /// <summary>
+    /// Turns the library's check off for this format: the schema is sent as written, even with
+    /// keywords the check cannot read, and the answer is not checked.
+    /// <see cref="ChatResponse.Response"/> still has the marker and a code fence taken off.
+    /// </summary>
+    public bool SkipCheck { get; }
+
+    /// <summary>
     /// Asks for an answer that follows <paramref name="schema"/>. A name or a schema the server would
-    /// refuse is refused here, before any request is sent.
+    /// refuse, and unless <paramref name="skipCheck"/> a schema the library's check cannot read, is
+    /// refused here, before any request is sent.
     /// </summary>
     /// <param name="name">The schema's name, such as <c>answer</c>: 1 to 64 ASCII letters, digits, <c>_</c> or <c>-</c>.</param>
     /// <param name="schema">A JSON Schema whose top level is an object. The format keeps its own copy.</param>
     /// <param name="strict">Whether the model must follow the schema exactly. True unless you say otherwise.</param>
+    /// <param name="skipCheck">
+    /// True sends the schema as written and leaves the answer unchecked (<see cref="SkipCheck"/>).
+    /// False unless you say otherwise.
+    /// </param>
+    /// <exception cref="PlexonUnsupportedSchemaException">
+    /// The schema uses a keyword the check cannot read, a <c>$ref</c> that leaves the schema or loops,
+    /// or a malformed value, and <paramref name="skipCheck"/> is false.
+    /// </exception>
     /// <exception cref="ArgumentException">The name is not 1 to 64 ASCII letters, digits, <c>_</c> or <c>-</c>, or the schema is not a JSON object.</exception>
-    public static ResponseFormat JsonSchema(string name, JsonElement schema, bool strict = true)
+    public static ResponseFormat JsonSchema(string name, JsonElement schema, bool strict = true, bool skipCheck = false)
     {
         if (!ValidSchemaName(name))
         {
-            throw new ArgumentException(InvalidSentence, nameof(name));
+            throw new ArgumentException($"{InvalidSentence}: name \"{name}\" is not 1 to 64 ASCII letters, digits, _ or -", nameof(name));
         }
         if (schema.ValueKind != JsonValueKind.Object)
         {
-            throw new ArgumentException(InvalidSentence, nameof(schema));
+            throw new ArgumentException($"{InvalidSentence}: schema is not a JSON object", nameof(schema));
         }
-        return new ResponseFormat(name, schema.Clone(), strict);
+        var copy = schema.Clone();
+        return new ResponseFormat(name, copy, strict, skipCheck, skipCheck ? null : Compile(copy));
     }
 
-    private const string InvalidSentence = "plexon: a response format needs a name of 1 to 64 ASCII letters, digits, _ or -, and a schema that is a JSON object";
+    /// <summary>The start of every error text of a format the library refuses.</summary>
+    internal const string InvalidSentence = "plexon: invalid response format";
+
+    /// <summary>
+    /// The compiled schema: the one the factory made, or, with <see cref="SkipCheck"/>, one compiled
+    /// now and kept. Safe for concurrent calls.
+    /// </summary>
+    /// <exception cref="PlexonUnsupportedSchemaException">The check cannot read the schema.</exception>
+    internal CompiledSchema Compiled()
+    {
+        if (Volatile.Read(ref _compiled) is { } c)
+        {
+            return c;
+        }
+        c = Compile(Schema);
+        return Interlocked.CompareExchange(ref _compiled, c, null) ?? c;
+    }
+
+    private static CompiledSchema Compile(JsonElement schema)
+    {
+        try
+        {
+            return CompiledSchema.Compile(schema);
+        }
+        catch (SchemaRefusedException e)
+        {
+            throw PlexonUnsupportedSchemaException.ForFormat(e.Message);
+        }
+    }
 
     /// <summary>Go's <c>validSchemaName</c>: 1 to 64 ASCII letters, digits, <c>_</c> or <c>-</c>.</summary>
     private static bool ValidSchemaName(string? s)
@@ -438,10 +506,37 @@ public sealed class ChatRequest
 
     /// <summary>
     /// Asks for an answer in JSON that follows a schema (<see cref="Plexon.ResponseFormat.JsonSchema"/>).
-    /// Null leaves it out. The document comes back as the ordinary reply and nobody checks it against
-    /// the schema. See <see cref="Plexon.ResponseFormat"/> for when the server refuses one.
+    /// Null leaves it out. The document comes back as the ordinary reply, and the library checks it
+    /// against the schema unless <see cref="Plexon.ResponseFormat.SkipCheck"/> is set. See
+    /// <see cref="Plexon.ResponseFormat"/> for the check and for when the server refuses a format.
     /// </summary>
     public ResponseFormat? ResponseFormat { get; set; }
+
+    /// <summary>
+    /// A new request with every setting of this one and <paramref name="messages"/> in place of its
+    /// messages. A test walks the public settable properties, so one added later is not forgotten here.
+    /// </summary>
+    internal ChatRequest CopyWith(IReadOnlyList<Message> messages) => new()
+    {
+        Messages = messages,
+        Model = Model,
+        Mode = Mode,
+        MaxTokens = MaxTokens,
+        SessionId = SessionId,
+        Persona = Persona,
+        PersonaName = PersonaName,
+        PersonaRules = PersonaRules,
+        Instructions = Instructions,
+        SmallPrompt = SmallPrompt,
+        SystemInfo = SystemInfo,
+        Tools = Tools,
+        ToolChoice = ToolChoice,
+        WebTools = WebTools,
+        ResponseStyle = ResponseStyle,
+        InputModality = InputModality,
+        Examples = Examples,
+        ResponseFormat = ResponseFormat,
+    };
 
     /// <summary>The body the server reads, as Go's <c>chatWire</c> writes it.</summary>
     /// <exception cref="ArgumentException">The request has no messages, a null one, or a tool with no input schema.</exception>
@@ -508,7 +603,11 @@ public sealed record ChatResponse
     [JsonPropertyName("success")]
     public bool Success { get; init; }
 
-    /// <summary>The reply, with the app's end-of-answer marker removed.</summary>
+    /// <summary>
+    /// The reply, with the app's end-of-answer marker removed. On a call with a
+    /// <see cref="ChatRequest.ResponseFormat"/> it is the JSON document as the library read it:
+    /// white space trimmed, the marker cut and one code fence around the whole text taken off.
+    /// </summary>
     [JsonPropertyName("response")]
     public string Response { get; init => field = value ?? ""; } = "";
 
@@ -567,6 +666,84 @@ public sealed record ChatResponse
     /// </summary>
     [JsonIgnore]
     public IReadOnlyList<string>? Marketplaces { get; init; }
+
+    /// <summary>
+    /// Marks a <see cref="Response"/> that <see cref="Account.ChatAsync"/> or
+    /// <see cref="ChatStream.CollectAsync"/> already read as a document (marker cut, one fence taken
+    /// off). <see cref="GetDocument"/>, <see cref="Deserialize{T}"/> and <see cref="CheckFormat"/> use
+    /// such a <see cref="Response"/> as it is: reading it a second time would cut a second marker, or
+    /// one written inside the fence. Not serialised and not printed. It takes part in equality.
+    /// </summary>
+    [JsonIgnore]
+    internal bool DocumentRead { get; init; }
+
+    /// <summary>
+    /// The JSON document of the answer: <see cref="Response"/> as it is when the library already read
+    /// it, otherwise <see cref="Response"/> read now.
+    /// </summary>
+    private string Document => DocumentRead ? Response : SchemaDocument.Read(Response);
+
+    /// <summary>
+    /// Parses the answer's JSON document. On a response that <see cref="Account.ChatAsync"/> or
+    /// <see cref="ChatStream.CollectAsync"/> answered for a call with a
+    /// <see cref="ChatRequest.ResponseFormat"/>, the document is <see cref="Response"/> as it is: the
+    /// library read it once already and does not read it again. On any other response (a call with no
+    /// format, <see cref="ChatStream.GetResponse"/>, one you built) it is <see cref="Response"/> with
+    /// white space trimmed, a leading <c>&lt;final&gt;</c> marker cut and one Markdown code fence
+    /// around the whole text taken off. A copy made with <c>with</c> keeps the fact that the library
+    /// already read it, so a copy given new text is used as it is.
+    /// </summary>
+    /// <exception cref="JsonException">The document is not JSON.</exception>
+    public JsonElement GetDocument()
+    {
+        using var doc = JsonDocument.Parse(Document);
+        return doc.RootElement.Clone();
+    }
+
+    /// <summary>
+    /// Decodes the answer's JSON document, read as <see cref="GetDocument"/> reads it, into your type.
+    /// </summary>
+    /// <param name="typeInfo">The type's JSON metadata, from your own <c>JsonSerializerContext</c>.</param>
+    /// <exception cref="JsonException">The document is not a JSON document of that type.</exception>
+    public T? Deserialize<T>(JsonTypeInfo<T> typeInfo)
+    {
+        ArgumentNullException.ThrowIfNull(typeInfo);
+        return JsonSerializer.Deserialize(Document, typeInfo);
+    }
+
+    /// <summary>
+    /// Checks the answer's JSON document against the schema of <paramref name="format"/>, even when
+    /// it has <see cref="ResponseFormat.SkipCheck"/> set: calling it is asking for the check. It
+    /// returns for a null format, and for an answer that calls a tool and has no text. The document
+    /// is read the way <see cref="GetDocument"/> reads it. This response is not changed.
+    /// </summary>
+    /// <param name="format">The format the answer should follow, or null.</param>
+    /// <exception cref="PlexonSchemaMismatchException">The document does not match; its <see cref="PlexonSchemaMismatchException.Response"/> is this response.</exception>
+    /// <exception cref="PlexonUnsupportedSchemaException">The check cannot read the schema of a format made with <c>skipCheck: true</c>.</exception>
+    public void CheckFormat(ResponseFormat? format)
+    {
+        if (format is null || ToolCallOnly)
+        {
+            return;
+        }
+        CheckAgainst(format.Compiled());
+    }
+
+    /// <summary>An answer that calls a tool and writes no text: it has no document to check.</summary>
+    private bool ToolCallOnly => ToolCalls is { Count: > 0 } && SchemaDocument.TrimAscii(Response).Length == 0;
+
+    /// <summary>Checks the document against a compiled schema, and throws on a mismatch.</summary>
+    internal void CheckAgainst(CompiledSchema schema)
+    {
+        if (ToolCallOnly)
+        {
+            return;
+        }
+        if (schema.Check(Document) is { Count: > 0 } problems)
+        {
+            throw new PlexonSchemaMismatchException(this, problems);
+        }
+    }
 
     /// <summary>
     /// The assistant message to add to the conversation: the reply, with its tool calls and
@@ -709,18 +886,44 @@ public sealed partial class Account
 {
     private const string ChatPath = "/api/v1/chat";
 
-    /// <summary>Sends one turn and waits for the whole answer.</summary>
+    /// <summary>
+    /// Sends one turn and waits for the whole answer.
+    /// <para>
+    /// With a <see cref="ChatRequest.ResponseFormat"/>, <see cref="ChatResponse.Response"/> is the
+    /// document as the library read it (marker and one code fence taken off, also with
+    /// <see cref="ResponseFormat.SkipCheck"/>), and unless <see cref="ResponseFormat.SkipCheck"/> is
+    /// set it is checked against the schema. An answer that only calls a tool is not checked. Without
+    /// a format nothing is read or checked. The library never sends a second call; see
+    /// <see cref="PlexonSchemaMismatchException.BuildRepairRequest"/>.
+    /// </para>
+    /// </summary>
     /// <param name="request">The turn. It needs at least one message.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <exception cref="ArgumentException">The request has no messages, or a tool has no input schema. Nothing was sent.</exception>
     /// <exception cref="PlexonException">The server refused the call.</exception>
+    /// <exception cref="PlexonSchemaMismatchException">
+    /// The answer does not match the format's schema. The call was served and charged, so the
+    /// exception's <see cref="PlexonSchemaMismatchException.Response"/> holds the answer, its usage and
+    /// its charge.
+    /// </exception>
     public async Task<ChatResponse> ChatAsync(ChatRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        var format = request.ResponseFormat;
         var wire = request.ToWire(stream: false, nameof(request));
         var call = new PlexonRequest(HttpMethod.Post, ChatPath) { Content = PlexonRequest.JsonBody(wire, PlexonJsonContext.Default.ChatWire) };
         var (resp, headers) = await CallAsync(call, PlexonJsonContext.Default.ChatResponse, cancellationToken).ConfigureAwait(false);
-        return resp with { Response = ChatResponse.StripFinal(resp.Response), Marketplaces = PlexonClient.Marketplaces(headers) };
+        resp = resp with { Marketplaces = PlexonClient.Marketplaces(headers) };
+        if (format is null)
+        {
+            return resp with { Response = ChatResponse.StripFinal(resp.Response) };
+        }
+        resp = resp with { Response = SchemaDocument.Read(resp.Response), DocumentRead = true };
+        if (!format.SkipCheck)
+        {
+            resp.CheckAgainst(format.Compiled());
+        }
+        return resp;
     }
 
     /// <summary>
@@ -735,13 +938,18 @@ public sealed partial class Account
     /// <param name="request">The turn. It needs at least one message.</param>
     /// <param name="cancellationToken">Cancels the call, the stream's reads included.</param>
     /// <exception cref="ArgumentException">The request has no messages, or a tool has no input schema. Nothing was sent.</exception>
+    /// <remarks>
+    /// On a turn with a <see cref="ChatRequest.ResponseFormat"/> the events are not checked;
+    /// <see cref="ChatStream.CollectAsync"/> checks the whole answer.
+    /// </remarks>
     /// <exception cref="PlexonException">The server refused the call before the stream opened.</exception>
     public async Task<ChatStream> ChatStreamAsync(ChatRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        var format = request.ResponseFormat;
         var wire = request.ToWire(stream: true, nameof(request));
         var opening = await OpenStreamAsync(ChatPath, PlexonRequest.JsonBody(wire, PlexonJsonContext.Default.ChatWire), cancellationToken).ConfigureAwait(false);
-        var stream = new ChatStream(opening);
+        var stream = new ChatStream(opening, format);
         if (!stream.IsEventStream)
         {
             // A summarizer turn answers whole even when a stream was asked for.

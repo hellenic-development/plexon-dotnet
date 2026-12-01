@@ -32,6 +32,7 @@ namespace Plexon;
 [JsonSerializable(typeof(Tool))]
 [JsonSerializable(typeof(ToolCall))]
 [JsonSerializable(typeof(FunctionCall))]
+[JsonSerializable(typeof(SchemaProblem))]
 // Chat
 [JsonSerializable(typeof(ChatWire))]
 [JsonSerializable(typeof(ChatResponse))]
@@ -42,6 +43,7 @@ namespace Plexon;
 [JsonSerializable(typeof(ToolsListResult))]
 [JsonSerializable(typeof(HostedTool))]
 [JsonSerializable(typeof(ToolOutput))]
+[JsonSerializable(typeof(OcrResult))]
 // Company
 [JsonSerializable(typeof(Company))]
 [JsonSerializable(typeof(PoolTopUp))]

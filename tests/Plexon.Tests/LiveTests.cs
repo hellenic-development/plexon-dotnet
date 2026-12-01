@@ -47,7 +47,10 @@ public sealed class ByNameOrderer : ITestCaseOrderer
 /// PLEXON_LIVE_GROUP         a user group's id or slug, to send as X-Plexon-Group; with
 ///                           PLEXON_LIVE_MONEY its desktop amount is changed and put back too
 /// PLEXON_LIVE_STRUCTURED=1  also runs one turn with a response_format and one with
-///                           tool_choice none (a server that does not serve them fails both)
+///                           tool_choice none (a server that does not serve them fails both),
+///                           and one report turn with a larger schema that logs whether the
+///                           answer matched and, when it did not, sends one repair request
+///                           (one or two charged calls; it never fails on a mismatch)
 /// </code>
 /// A test that moves money or makes media is skipped by its attribute unless its own switch is
 /// set, and checks the switch again as its first line. The key is read from the environment and
@@ -932,23 +935,24 @@ public class LiveTests(ITestOutputHelper output)
         req.ResponseFormat = ResponseFormat.JsonSchema("opening_hours", schema);
 
         var stream = await acct.ChatStreamAsync(req, ct);
+        // CollectAsync checks the document against the schema.
         var resp = await stream.CollectAsync(ct);
         output.WriteLine($"answer: \"{resp.Response}\" metered={resp.Metered}");
-        JsonElement doc;
+        OpeningHours? doc;
         try
         {
-            doc = Json(resp.Response);
+            doc = resp.Deserialize(TestJsonContext.Default.OpeningHours);
         }
         catch (JsonException e)
         {
-            throw new XunitException($"the answer is not a JSON document: {e.Message}\n{resp.Response}");
+            throw new XunitException($"the answer does not decode: {e.Message}\n{resp.Response}");
         }
-        Assert.True(doc.ValueKind == JsonValueKind.Object, $"the answer is not a JSON object: {resp.Response}");
-        if (!doc.TryGetProperty("opens", out _))
+        Assert.True(doc is not null, $"the answer is a JSON null: {resp.Response}");
+        if (doc.Opens is null)
         {
             Errorf($"the document has no opens: {resp.Response}");
         }
-        if (!doc.TryGetProperty("days", out _))
+        if (doc.Days is null)
         {
             Errorf($"the document has no days: {resp.Response}");
         }
@@ -957,6 +961,61 @@ public class LiveTests(ITestOutputHelper output)
             Errorf("no charge on the answer");
         }
         NoErrors();
+    }
+
+    /// <summary>
+    /// Go's TestLive15StructuredReport. It asks for a schema with many required members, an enum and
+    /// a nested list, which a model may miss on the first try. It only reports: a model's miss is not
+    /// a defect of the library. On a mismatch it sends the repair request once and reports the second
+    /// answer. It fails only on a transport or server error, or a missing response.
+    /// </summary>
+    [LiveFact("PLEXON_LIVE_STRUCTURED")]
+    public async Task Live15_StructuredReport()
+    {
+        using var c = Client();
+        var acct = LiveAccount(c);
+        var ct = Within(TimeSpan.FromMinutes(5));
+        // The keys in Go's order: json.Marshal writes a map's keys sorted.
+        const string Line = """{"additionalProperties":false,"properties":{"name":{"type":"string"},"qty":{"minimum":1,"type":"integer"},"sku":{"type":"string"},"unit_price":{"minimum":0,"type":"number"}},"required":["sku","name","qty","unit_price"],"type":"object"}""";
+        var schema = Json("""{"additionalProperties":false,"properties":{"allergens":{"items":{"type":"string"},"type":"array"},"currency":{"const":"EUR","type":"string"},"customer":{"type":"string"},"items_count":{"type":"integer"},"lines":{"items":""" + Line + ""","minItems":1,"type":"array"},"notes":{"type":["string","null"]},"order_id":{"type":"string"},"paid":{"type":"boolean"},"pickup_date":{"maxLength":10,"minLength":10,"type":"string"},"pickup_hour":{"maximum":19,"minimum":7,"type":"integer"},"status":{"enum":["received","baking","ready","collected","cancelled"],"type":"string"},"total":{"minimum":0,"type":"number"}},"required":["order_id","customer","status","pickup_date","pickup_hour","paid","total","currency","items_count","notes","allergens","lines"],"type":"object"}""");
+        var req = Bakery([Message.UserText("Order 4821 for Maria: two sourdough loaves at 4.50 each and a dozen almond croissants at 1.80 each, to collect on 2026-12-05 at 9. Not paid yet. She is allergic to sesame. Summarise the order.")]);
+        req.Persona = "You are the order desk of Acme Bakery.";
+        req.ResponseFormat = ResponseFormat.JsonSchema("bakery_order", schema);
+
+        var (resp, mismatch) = await ChatOrMismatch(acct, req, ct);
+        Assert.True(resp is not null, "no response");
+        output.WriteLine($"first answer matched: {mismatch is null}, charge {Charge(resp)} credits");
+        if (mismatch is null)
+        {
+            return;
+        }
+        foreach (var p in mismatch.Problems)
+        {
+            output.WriteLine($"problem: {p}");
+        }
+        output.WriteLine($"first answer: \"{resp.Response}\"");
+
+        var (again, mismatch2) = await ChatOrMismatch(acct, mismatch.BuildRepairRequest(req), ct);
+        Assert.True(again is not null, "no response to the repair request");
+        output.WriteLine($"repaired answer matched: {mismatch2 is null}, charge {Charge(again)} credits");
+        foreach (var p in mismatch2?.Problems ?? [])
+        {
+            output.WriteLine($"problem after repair: {p}");
+        }
+
+        static async Task<(ChatResponse? Resp, PlexonSchemaMismatchException? Mismatch)> ChatOrMismatch(Account acct, ChatRequest req, CancellationToken ct)
+        {
+            try
+            {
+                return (await acct.ChatAsync(req, ct), null);
+            }
+            catch (PlexonSchemaMismatchException e)
+            {
+                return (e.Response, e);
+            }
+        }
+
+        static string Charge(ChatResponse r) => r.Metered is { } m ? m.Credits.ToString("0.000000", System.Globalization.CultureInfo.InvariantCulture) : "(none)";
     }
 
     [LiveFact("PLEXON_LIVE_STRUCTURED")]

@@ -883,7 +883,7 @@ public class ChatTests
     public async Task ResponseFormat_StrictFalseIsWritten()
     {
         using var fs = new FakeServer();
-        fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{}"}"""));
+        fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{\"ok\":true}"}"""));
         using var c = fs.NewClient(CompanyKey);
         var rf = ResponseFormat.JsonSchema("answer", OkSchema(), strict: false);
         Assert.Equal("json_schema", rf.Type);
@@ -908,7 +908,7 @@ public class ChatTests
     public async Task ResponseFormat_GoesOutBesideTools()
     {
         using var fs = new FakeServer();
-        fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{}"}"""));
+        fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{\"ok\":true}"}"""));
         using var c = fs.NewClient(CompanyKey);
         await c.Account("a").ChatAsync(new ChatRequest
         {
@@ -920,34 +920,37 @@ public class ChatTests
     }
 
     // Go's TestResponseFormatMistakesAreRefusedBeforeARequest. The C# helper refuses at once, so
-    // no request can carry a format the server would refuse.
+    // no request can carry a format the server would refuse. The text before .NET's
+    // " (Parameter '...')" suffix is Go's, letter for letter.
     [Fact]
     public async Task ResponseFormat_MistakesAreRefusedBeforeARequest()
     {
-        const string Sentence = "plexon: a response format needs a name of 1 to 64 ASCII letters, digits, _ or -, and a schema that is a JSON object";
-        var cases = new (string Name, Func<ResponseFormat> Make)[]
+        static string BadName(string name) => $"plexon: invalid response format: name \"{name}\" is not 1 to 64 ASCII letters, digits, _ or -";
+        const string NotAnObject = "plexon: invalid response format: schema is not a JSON object";
+        var cases = new (string Name, Func<ResponseFormat> Make, string Text, string Param)[]
         {
-            ("empty name", () => ResponseFormat.JsonSchema("", OkSchema())),
-            ("a space", () => ResponseFormat.JsonSchema("my answer", OkSchema())),
-            ("only spaces", () => ResponseFormat.JsonSchema(" ", OkSchema())),
-            ("a dot", () => ResponseFormat.JsonSchema("answer.v1", OkSchema())),
-            ("not ASCII", () => ResponseFormat.JsonSchema("απάντηση", OkSchema())),
-            ("65 characters", () => ResponseFormat.JsonSchema(new string('a', 65), OkSchema())),
-            ("null name", () => ResponseFormat.JsonSchema(null!, OkSchema())),
-            ("no schema", () => ResponseFormat.JsonSchema("answer", default)),
-            ("a JSON null", () => ResponseFormat.JsonSchema("answer", Json("null"))),
-            ("a list", () => ResponseFormat.JsonSchema("answer", Json("""["type"]"""))),
-            ("a string", () => ResponseFormat.JsonSchema("answer", Json("\"object\""))),
-            ("a raw JSON list", () => ResponseFormat.JsonSchema("answer", Json("[{}]"))),
+            ("empty name", () => ResponseFormat.JsonSchema("", OkSchema()), BadName(""), "name"),
+            ("a space", () => ResponseFormat.JsonSchema("my answer", OkSchema()), BadName("my answer"), "name"),
+            ("only spaces", () => ResponseFormat.JsonSchema(" ", OkSchema()), BadName(" "), "name"),
+            ("a dot", () => ResponseFormat.JsonSchema("answer.v1", OkSchema()), BadName("answer.v1"), "name"),
+            ("not ASCII", () => ResponseFormat.JsonSchema("απάντηση", OkSchema()), BadName("απάντηση"), "name"),
+            ("65 characters", () => ResponseFormat.JsonSchema(new string('a', 65), OkSchema()), BadName(new string('a', 65)), "name"),
+            ("null name", () => ResponseFormat.JsonSchema(null!, OkSchema()), BadName(""), "name"),
+            ("no schema", () => ResponseFormat.JsonSchema("answer", default), NotAnObject, "schema"),
+            ("a JSON null", () => ResponseFormat.JsonSchema("answer", Json("null")), NotAnObject, "schema"),
+            ("a list", () => ResponseFormat.JsonSchema("answer", Json("""["type"]""")), NotAnObject, "schema"),
+            ("a string", () => ResponseFormat.JsonSchema("answer", Json("\"object\"")), NotAnObject, "schema"),
+            ("a raw JSON list", () => ResponseFormat.JsonSchema("answer", Json("[{}]")), NotAnObject, "schema"),
         };
-        foreach (var (name, make) in cases)
+        foreach (var (name, make, text, param) in cases)
         {
             var e = Assert.Throws<ArgumentException>(make);
-            Assert.True(e.Message.StartsWith(Sentence, StringComparison.Ordinal), $"{name}: {e.Message}");
+            Assert.True(e.Message == $"{text} (Parameter '{param}')", $"{name}: {e.Message}");
+            Assert.Equal(param, e.ParamName);
         }
 
         using var fs = new FakeServer();
-        fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{}"}"""));
+        fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{\"ok\":true}"}"""));
         using var c = fs.NewClient(CompanyKey);
         await c.Account("a").ChatAsync(new ChatRequest { Messages = [Message.UserText("x")], ResponseFormat = ResponseFormat.JsonSchema(new string('a', 64), OkSchema()) });
         await c.Account("a").ChatAsync(new ChatRequest { Messages = [Message.UserText("x")], ResponseFormat = ResponseFormat.JsonSchema("Answer_v-1", OkSchema()) });

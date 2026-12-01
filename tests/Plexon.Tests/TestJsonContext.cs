@@ -20,6 +20,28 @@ internal sealed class WeatherArgs
     public string? City { get; set; }
 }
 
+/// <summary>The README's order status, decoded by the schema tests.</summary>
+internal sealed class OrderStatusDoc
+{
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+
+    [JsonPropertyName("eta_days")]
+    public int? EtaDays { get; set; }
+}
+
+/// <summary>The document of the live response format test.</summary>
+internal sealed class OpeningHours
+{
+    [JsonPropertyName("opens")]
+    public string? Opens { get; set; }
+
+    [JsonPropertyName("days")]
+    public int? Days { get; set; }
+}
+
+[JsonSerializable(typeof(OrderStatusDoc))]
+[JsonSerializable(typeof(OpeningHours))]
 [JsonSerializable(typeof(Dictionary<string, Usd>))]
 [JsonSerializable(typeof(WeatherArgs))]
 [JsonSerializable(typeof(Usd))]

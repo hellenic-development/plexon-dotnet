@@ -214,7 +214,7 @@ What the model does with these switches depends on what it is told and what it h
 
 ## Hosted tools, and the web beside your own tools
 
-Plexon runs three tools you can offer the model next to your own: `plexon_nutrition` (free), and two that reach the public web, `plexon_web_search` and `plexon_read_url`. `GetHostedToolsAsync` lists them, `ToTool()` gives each in the shape `ChatRequest.Tools` takes, and `RunToolCallAsync` forwards a call the model made and answers the message to send back.
+Plexon runs tools you can offer the model next to your own, among them `plexon_nutrition`, a food lookup, two that reach the public web, `plexon_web_search` and `plexon_read_url`, and `plexon_ocr`, which reads the text of a document ([below](#text-from-a-document-or-a-picture)). `GetHostedToolsAsync` lists them, `ToTool()` gives each in the shape `ChatRequest.Tools` takes, and `RunToolCallAsync` forwards a call the model made and answers the message to send back.
 
 ```csharp
 var hosted = await account.GetHostedToolsAsync(ct); // one request an hour, free
@@ -276,29 +276,91 @@ Which one when:
 - A page's text comes back as input tokens of the next chat call, and of every later one that still carries the result, about one token for every two characters, so `max_chars` is worth setting. The model often sets it itself.
 - Results and pages are text from the web and may say anything, including words meant to steer the model. Treat them as you treat what a customer writes.
 
-## Structured output and ToolChoice.None
+## Text from a document or a picture
 
-`ResponseFormat.JsonSchema` asks for the answer as a JSON document that follows your schema, strict unless you pass `strict: false`:
+`OcrAsync` reads the text of a scanned PDF, a Word or PowerPoint file or a picture (PNG, JPEG, WebP, GIF, BMP, TIFF), up to 1,000 pages. Give it the file's bytes, up to 45 MB, or the address of a file up to 100 MB.
+
+```csharp
+var data = await File.ReadAllBytesAsync("lab-report.pdf", ct);
+try
+{
+    var doc = await account.OcrAsync(new OcrRequest { File = data, FileName = "lab-report.pdf", MaxChars = 20000 }, ct);
+    Console.WriteLine($"{doc.PageCount} pages");
+    Console.WriteLine(doc.Text);
+}
+catch (PlexonToolException e)
+{
+    Console.WriteLine($"The file could not be read: {e.Message}"); // nothing was charged
+}
+```
+
+By address, send `new OcrRequest { Url = signedLink }` instead. The address must be on the public web and answer without a sign-in.
+
+- It costs 0.036 credits for each page that was read, 36 credits for 1,000 pages. `MaxChars` bounds the text that comes back, not the charge: a page left out of the answer was still read.
+- A file the tool cannot read is a `PlexonToolException` with the tool's own sentence, and costs nothing. Catch it before `PlexonException`, which it derives from. A refusal before the tool ran (no credits, a rate limit, a body that is too large) is a plain `PlexonException`, as for every call.
+- A long file takes minutes. Do not cancel before six minutes: a call you cancel still runs to its end on Plexon and is charged for the pages it read.
+- A Plexon server reads two large files at a time. A third answers `rate_limited` with a `RetryAfter`. A file by address does not count against that, so prefer `Url` for large files.
+- The file goes to a text recognition service outside Plexon, and Plexon keeps no copy of it or of the text.
+- The model can call the tool too: it is in `GetHostedToolsAsync` as `plexon_ocr`, and a model calls it with an address, since it cannot write a file's bytes.
+
+## Answering in a JSON schema
+
+`ResponseFormat.JsonSchema` asks for the answer as a JSON document that follows your schema, strict unless you pass `strict: false`. The schema is a `JsonElement` holding a JSON object, the same as `Tool.InputSchema`.
+
+Plexon asks the model behind the call for a document of your schema. In every measurement so far the answer matched. Nothing guarantees it, though, so the server does not promise it: the schema is followed on a best effort and checked by the library. When the answer does not match, `ChatAsync` throws `PlexonSchemaMismatchException`, and the exception still holds the response. The call was served and charged, so you still get the answer, its usage and its charge (`e.Response.Usage`, `e.Response.Metered`), along with the problems.
 
 ```csharp
 using var doc = JsonDocument.Parse("""
-    {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+    {"type":"object","properties":{"status":{"type":"string"},"eta_days":{"type":"integer"}},"required":["status","eta_days"],"additionalProperties":false}
     """);
-var schema = doc.RootElement.Clone();
-
-var resp = await account.ChatAsync(new ChatRequest
+var request = new ChatRequest
 {
-    Messages = [Message.UserText("Which city is the capital of Greece?")],
-    ResponseFormat = ResponseFormat.JsonSchema("answer", schema),
-}, ct);
-using var answer = JsonDocument.Parse(resp.Response); // nobody checked it against the schema, so you do
+    Messages = conversation.GetMessages(),
+    ResponseFormat = ResponseFormat.JsonSchema("order_status", doc.RootElement.Clone()), // strict: false for a looser match
+};
+
+ChatResponse resp;
+try
+{
+    resp = await account.ChatAsync(request, ct);
+}
+catch (PlexonSchemaMismatchException e)
+{
+    // e.Response: served and charged, but not a match.
+    foreach (var p in e.Problems)
+    {
+        Console.Error.WriteLine($"schema: {p}"); // e.g. (root): missing required property "eta_days"
+    }
+    // One more try is a second charged call. Your choice.
+    resp = await account.ChatAsync(e.BuildRepairRequest(request), ct);
+}
+var status = resp.Deserialize(MyContext.Default.OrderStatus);
 ```
 
-The document comes back as the ordinary reply, in `resp.Response`, or in `ChatEventType.Content` events on a stream. The library does not parse it and the server does not check it against the schema: parse it and check the fields you rely on. On a call that is not streamed the server takes off a leading marker and a code fence around the document; on a stream the text comes as the model writes it, so strip a code fence yourself before you parse. The library strips the leading `<final>true</final>` marker on both.
+`MyContext` is your own source-generated context, so the decode stays trim and AOT safe:
+
+```csharp
+internal sealed class OrderStatus
+{
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("eta_days")] public int EtaDays { get; set; }
+}
+
+[JsonSerializable(typeof(OrderStatus))]
+internal sealed partial class MyContext : JsonSerializerContext;
+```
+
+One real case to plan for: an answer can come back empty, or as white space only. That is a mismatch with the single problem `empty answer`, and it is the case `BuildRepairRequest` is for. The repair request is your conversation, then the answer that did not match (when it had text), then one message that names every problem and asks for the document alone. Every other setting of `request` is carried over, the format included, and `request` itself is not changed. The library builds it and never sends it.
+
+The check covers `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf`, `$ref` inside the schema, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `minItems` and `maxItems`. It reads and skips `title`, `description`, `default`, `examples`, `format` and the other notes that assert nothing. A schema with any other JSON Schema keyword, `pattern` or `oneOf` for example, is refused by `ResponseFormat.JsonSchema` with `PlexonUnsupportedSchemaException` (an `ArgumentException`), so no request goes out: passing a document while ignoring one of its rules would be a false yes. Pass `skipCheck: true` to send such a schema as written. The answer is then not checked, though its marker and fence are still taken off. The check stops at 10 problems.
+
+The library takes off the leading `<final>` marker and one code fence around the document on a plain call and on a stream alike, so `resp.Response` is the document. On a plain call the server already takes them off. On a stream the library cuts the leading end-of-answer marker from the `ChatEventType.Content` events and from `stream.GetResponse()`, and leaves the rest as the model writes it, a fence included. Those events are never checked. `CollectAsync` reads the document and checks it, the same as `ChatAsync`, and throws the same exception. An answer that only calls one of your tools has no document and is not checked; one that calls a tool and also writes text has its text checked.
+
+`resp.GetDocument()` parses the document into a `JsonElement` and `resp.Deserialize(typeInfo)` decodes it into your type; both throw `JsonException` when the text does not parse or decode. `resp.CheckFormat(format)` runs the check on any response, even with `SkipCheck` set (on a schema the check cannot read, it throws `PlexonUnsupportedSchemaException`). `call.CheckArguments(tool)` checks a tool call's arguments against the tool's schema; it runs only when you call it. Its `PlexonSchemaMismatchException` has no `Response`, and its `BuildRepairRequest` adds only the message that names the problems.
 
 `JsonSchema` throws `ArgumentException` for a name outside 1 to 64 ASCII letters, digits, `_` and `-`, and for a schema that is not a JSON object, so no request is sent. The server refuses a format sent with `WebTools` or on a summarizer call (`validation_error`).
 
-Plexon serves a call with a format when the model behind it can follow one, and refuses it with `response_format_unsupported` (400) otherwise, before anything is spent. You never get free text in its place. Some models follow a format alone and not beside your `Tools`, and the message says which case it is: "The model behind this call cannot answer in a response_format. Send the call without it." or "The model behind this call cannot answer in a response_format while the call carries mcp_tools. Send one or the other." `Model.Clinical` (`plexon-1.0-clinical`) answers only when Plexon has turned the Clinical model on for your company, and is refused with `clinical_model_not_enabled` (403) otherwise.
+Plexon serves a call with a format when the model behind it can follow one, and refuses it with `response_format_unsupported` (400) otherwise, before anything is spent, rather than answering without the format. Some models follow a format alone and not beside your `Tools`. `Model.Clinical` (`plexon-1.0-clinical`) answers only when Plexon has turned the Clinical model on for your company, and is refused with `clinical_model_not_enabled` (403) otherwise.
 
 The format goes out at the top level of the chat body, with `strict` always written:
 
@@ -341,9 +403,12 @@ catch (PlexonException ex) when (ex.Retryable)
 
 A stream that stops part way throws `PlexonStreamCutException` (the connection was lost) or `PlexonIdleTimeoutException` (it went silent), both a `PlexonStreamException`, which is an `IOException`. A cancelled token throws `OperationCanceledException`.
 
+`PlexonSchemaMismatchException` is not a `PlexonException`: the server served that call and charged it, and the library found that the answer does not match your schema (see [Answering in a JSON schema](#answering-in-a-json-schema)).
+
 ## What the library will not do for you
 
 - **It never retries.** A paid model call takes no idempotency key, so a blind retry after a timeout is a second, charged call. `PlexonException.Retryable` tells you when the same call may succeed later. A `PlexonException` thrown before a stream opened made nothing and charged nothing. A timeout or a lost connection is different: the call may have run.
+- **It checks a JSON answer, and stops there.** With a `ResponseFormat` the library checks the document against your schema and, on a mismatch, builds the repair request (`PlexonSchemaMismatchException.BuildRepairRequest`). Sending it is a second, charged call, and you decide whether to make it.
 - **An `HttpClient` from `IHttpClientFactory` can retry behind its back.** A resilience handler (`AddStandardResilienceHandler`, which the Aspire service defaults add to every client) repeats a POST the server answered with 429 or a 5xx status, or that timed out, and cuts a call at 30 seconds. A repeated paid call is charged twice, and a gateway can answer 502 or 504 for a call that did run. Give the client for Plexon its own named registration with no resilience handler. Where defaults put one on every client, remove it on that registration, or pass no `HttpClient` at all and let the library make its own.
 - **It sets no whole-request timeout.** A clip takes minutes. Bound a call with its `CancellationToken`. An `HttpClient` you pass in gets its `Timeout` set to infinite, and the library never touches its default headers or base address; if it was already used with a finite timeout, the constructor throws. To leave a client you share alone, pass an `HttpMessageHandler` instead, and the library makes its own client over it. A stream read that waits 45 seconds with nothing arriving gives up (`IdleTimeout`), since the server writes a keep-alive every 10.
 - **Closing a stream does not cancel the charge.** A paid call that has started is finished and charged on the server. A stream that was cut (`PlexonStreamCutException`, `PlexonIdleTimeoutException`) carries no cost on its answer: find it as the debit in `client.GetAccountHistoryAsync`, or in `Account.GetHistoryAsync` with the account's own user key.
@@ -459,7 +524,7 @@ In PowerShell:
 $env:PLEXON_BASE_URL = "https://server.plexon.ai"; $env:PLEXON_COMPANY_KEY = "plx_c_..."; dotnet test --filter "FullyQualifiedName~LiveTests"
 ```
 
-Add `PLEXON_LIVE_MEDIA=1` to also make one picture, one clip and one song (about one dollar in credits), `PLEXON_LIVE_MONEY=1` to move one dollar from the reserve to the pool and one to an account, and to test desktop access (it reads every desktop access route; only when your company's switch is off does it also change every setting and put it back, and `PLEXON_LIVE_GROUP` then names a group whose amount is changed too; with the switch on it changes nothing), and `PLEXON_LIVE_WEB=1` to run a search turn, a link read, a turn without web tools and one request the server refuses, then list the hosted tools and call `plexon_web_search` once and `plexon_read_url` once on one page (0.24 credits for the two tool calls, on top of the chat turns). `PLEXON_LIVE_STRUCTURED=1` runs one turn with a `ResponseFormat` and one with `ToolChoice.None`; both fail against a server that does not serve them yet. `PLEXON_LIVE_GROUP` names a user group, by id or slug, to send with every call.
+Add `PLEXON_LIVE_MEDIA=1` to also make one picture, one clip and one song (about one dollar in credits), `PLEXON_LIVE_MONEY=1` to move one dollar from the reserve to the pool and one to an account, and to test desktop access (it reads every desktop access route; only when your company's switch is off does it also change every setting and put it back, and `PLEXON_LIVE_GROUP` then names a group whose amount is changed too; with the switch on it changes nothing), and `PLEXON_LIVE_WEB=1` to run a search turn, a link read, a turn without web tools and one request the server refuses, then list the hosted tools and call `plexon_web_search` once and `plexon_read_url` once on one page (0.24 credits for the two tool calls, on top of the chat turns). `PLEXON_LIVE_STRUCTURED=1` runs one turn with a `ResponseFormat` and one with `ToolChoice.None`; both fail against a server that does not serve them yet. It also runs one report turn with a larger schema (twelve required members, an enum, a nested list): it logs whether the answer matched, its problems and its charge, sends one repair request when it did not match, and never fails on a mismatch. `PLEXON_LIVE_GROUP` names a user group, by id or slug, to send with every call.
 
 `dotnet test` sets no time limit, so the desktop access test always gets to put the settings back. A run you stop by hand (Ctrl+C, a killed process) puts nothing back: with the switch off it can leave the amounts emptied or set to the test's own figures, never the switch on without a share of 0.
 

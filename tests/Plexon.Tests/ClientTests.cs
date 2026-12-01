@@ -389,5 +389,5 @@ public class ClientTests
         Assert.Equal(want, PlexonClient.VersionFrom(informational));
 
     [Fact]
-    public void VersionIsThePackageVersion() => Assert.Equal("0.1.0", PlexonClient.Version);
+    public void VersionIsThePackageVersion() => Assert.Equal("0.0.1", PlexonClient.Version);
 }

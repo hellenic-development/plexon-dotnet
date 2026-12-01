@@ -174,11 +174,19 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     private bool _started;
     private bool _trimLead;
 
-    internal ChatStream(StreamOpening opening)
+    // _format is the request's response format, null when it had none. _raw gathers the reply
+    // exactly as it arrived, marker included, only when there is a format: CollectAsync reads the
+    // document from it, so one marker is cut and never two.
+    private readonly ResponseFormat? _format;
+    private readonly StringBuilder? _raw;
+
+    internal ChatStream(StreamOpening opening, ResponseFormat? format = null)
         : base(opening)
     {
         Decode = DecodeEvent;
         AtEnd = Flush;
+        _format = format;
+        _raw = format is null ? null : new StringBuilder();
     }
 
     /// <summary>
@@ -188,6 +196,13 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     /// see <see cref="ChatResponse.Web"/> for what its counts are then. Each call builds a new value,
     /// with lists of its own that cannot be edited, so nothing you do to it changes what the stream
     /// gathers.
+    /// <para>
+    /// The reply is the text as it arrived, with only the end-of-answer marker cut, even on a turn
+    /// with a <see cref="ChatRequest.ResponseFormat"/>: it does not take off a code fence and does
+    /// not check the document. <see cref="CollectAsync"/> does, and its verdict is the one to trust:
+    /// <see cref="ChatResponse.CheckFormat"/> on what this method answers reads the text again, after
+    /// the marker was already cut.
+    /// </para>
     /// </summary>
     public ChatResponse GetResponse()
     {
@@ -218,8 +233,21 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     /// Reads the stream to its end and answers the whole turn, the same as
     /// <see cref="Account.ChatAsync"/> would. It disposes the stream. A failure is thrown, and
     /// <see cref="GetResponse"/> still answers the part that arrived.
+    /// <para>
+    /// On a turn with a <see cref="ChatRequest.ResponseFormat"/> that ended well, it reads the
+    /// document out of the reply (marker and one code fence taken off) and, unless
+    /// <see cref="ResponseFormat.SkipCheck"/> is set, checks it, as <see cref="Account.ChatAsync"/>
+    /// does. After a stream that failed, the failure is thrown and nothing is checked. After a stream
+    /// that was closed before the whole answer arrived (a loop left early, or the stream disposed), it answers what
+    /// <see cref="GetResponse"/> answers, neither read nor checked.
+    /// </para>
     /// </summary>
     /// <param name="cancellationToken">Cancels the reads; the stream is then gone.</param>
+    /// <exception cref="PlexonSchemaMismatchException">
+    /// The answer does not match the format's schema. The call was served and charged, so the
+    /// exception's <see cref="PlexonSchemaMismatchException.Response"/> holds the answer, its usage and
+    /// its charge.
+    /// </exception>
     public async Task<ChatResponse> CollectAsync(CancellationToken cancellationToken = default)
     {
         try
@@ -232,7 +260,18 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
         {
             await DisposeAsync().ConfigureAwait(false);
         }
-        return GetResponse();
+        var resp = GetResponse();
+        if (_format is null || !Complete)
+        {
+            // No format, or a stream closed before its end: the part that arrived, as it is.
+            return resp;
+        }
+        resp = resp with { Response = SchemaDocument.Read(_raw!.ToString()), DocumentRead = true };
+        if (!_format.SkipCheck)
+        {
+            resp.CheckAgainst(_format.Compiled());
+        }
+        return resp;
     }
 
     /// <summary>
@@ -255,6 +294,7 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
         {
             throw new JsonException("plexon: decode chat answer: the answer is null");
         }
+        _raw?.Append(whole.Response);
         var reply = ChatResponse.StripFinal(whole.Response);
         _success = whole.Success;
         _text.Append(reply);
@@ -389,6 +429,7 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     private bool Content(string text, [MaybeNullWhen(false)] out ChatEvent ev)
     {
         ev = null;
+        _raw?.Append(text);
         const string marker = ChatResponse.FinalMarker;
         if (!_started)
         {

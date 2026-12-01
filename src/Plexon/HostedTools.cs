@@ -226,10 +226,12 @@ public sealed partial class Account
     /// for as long as the server says it may (an hour), so calling this before every chat turn is
     /// one request an hour. Listing is free.
     /// <para>
-    /// There are three tools: <c>plexon_nutrition</c>, which is free, and two that reach the public
-    /// web, <c>plexon_web_search</c> and <c>plexon_read_url</c>: a search is charged when it returns
-    /// results, a read for each page it returns (<see cref="CallHostedToolAsync"/> says what). Offer
-    /// only the ones you want the model to use.
+    /// Among them: <c>plexon_nutrition</c>, a food lookup; two that reach the public web,
+    /// <c>plexon_web_search</c> and <c>plexon_read_url</c>: a search is charged when it returns
+    /// results, a read for each page it returns (<see cref="CallHostedToolAsync"/> says what); and
+    /// <c>plexon_ocr</c>, which reads the text of a document or a picture and is charged for each
+    /// page it read (<see cref="OcrAsync"/> calls it with a file of yours). Offer only the ones you
+    /// want the model to use.
     /// </para>
     /// <para>
     /// The request that fills the list is a POST, so with a handle nobody has used it creates that
@@ -264,9 +266,13 @@ public sealed partial class Account
     /// take up to 30 seconds. A search answers in about a second.
     /// </para>
     /// <para>
+    /// <c>plexon_ocr</c> costs 0.036 credits for each page it read and can take minutes;
+    /// <see cref="OcrAsync"/> says the rest and takes a file's bytes for you.
+    /// </para>
+    /// <para>
     /// The answer does not carry the cost: it is one row of the account's history, with the task
-    /// <c>web_search</c> or <c>read_url</c>, which <see cref="PlexonClient.GetAccountHistoryAsync"/>
-    /// reads.
+    /// <c>web_search</c>, <c>read_url</c> or <c>ocr</c>, which
+    /// <see cref="PlexonClient.GetAccountHistoryAsync"/> reads.
     /// </para>
     /// <para>
     /// A call of a web tool can be refused before it runs, as a <see cref="PlexonException"/> with

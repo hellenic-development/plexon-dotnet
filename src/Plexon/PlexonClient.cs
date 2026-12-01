@@ -80,7 +80,7 @@ public sealed partial class PlexonClient : IDisposable
     public static readonly TimeSpan DefaultIdleTimeout = TimeSpan.FromSeconds(45);
 
     /// <summary>
-    /// The version of this library, such as <c>0.1.0</c>, or <c>dev</c> when the build does not say.
+    /// The version of this library, such as <c>0.0.1</c>, or <c>dev</c> when the build does not say.
     /// It is sent in the User-Agent header.
     /// </summary>
     public static string Version { get; } =

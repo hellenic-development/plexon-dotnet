@@ -182,6 +182,7 @@ public class PlexonStream<TEvent> : IAsyncEnumerable<TEvent>, IAsyncDisposable
     private readonly Queue<TEvent> _queue = new();
     private ExceptionDispatchInfo? _failure;
     private bool _done;
+    private bool _complete;
     private bool _released;
 
     /// <summary>Takes over an opened stream. <paramref name="decode"/> may instead be set later.</summary>
@@ -226,6 +227,12 @@ public class PlexonStream<TEvent> : IAsyncEnumerable<TEvent>, IAsyncDisposable
     /// <summary>The failure that stopped the stream, or null.</summary>
     internal Exception? Failure => _failure?.SourceException;
 
+    /// <summary>
+    /// Whether the answer ended whole: the closing marker was read, or <see cref="MarkDone"/> ran.
+    /// A stream the caller disposed early is done but not complete.
+    /// </summary>
+    internal bool Complete => _complete;
+
     /// <summary>The body under its idle timer. A test fires the timer by hand.</summary>
     internal IdleBody Body => _body;
 
@@ -236,6 +243,7 @@ public class PlexonStream<TEvent> : IAsyncEnumerable<TEvent>, IAsyncDisposable
     internal void MarkDone()
     {
         _done = true;
+        _complete = true;
         Release();
     }
 
@@ -302,6 +310,7 @@ public class PlexonStream<TEvent> : IAsyncEnumerable<TEvent>, IAsyncDisposable
             if (ev.Done)
             {
                 _done = true;
+                _complete = true;
                 Release();
                 if (AtEnd is { } atEnd && atEnd(out var last))
                 {
