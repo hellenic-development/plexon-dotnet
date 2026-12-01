@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <RootNamespace>Plexon</RootNamespace>
+    <AssemblyName>Plexon</AssemblyName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+
+    <PackageId>Plexon</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Hellenic Development</Authors>
+    <Description>A client for the Plexon API, every route a key can call: chat with tools, web search or a JSON schema answer, pictures, clips, songs, speech, transcription, the hosted tools, balances, and the company's pool, accounts, top ups, ledgers and desktop access.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://plexon.ai/api/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/hellenic-development/plexon-dotnet</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>plexon;ai;llm;chat;sse;api-client</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <InternalsVisibleTo Include="Plexon.Tests" />
+  </ItemGroup>
+
+</Project>

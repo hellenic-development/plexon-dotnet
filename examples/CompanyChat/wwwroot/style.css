@@ -1,0 +1,441 @@
+:root {
+  --paper: #f6f0e4;
+  --card: #fffdf8;
+  --ink: #2b2118;
+  --soft: #7a6a58;
+  --line: #e2d6c2;
+  --crust: #a8552a;
+  --crust-dark: #8a4320;
+  --mine: #efe3cf;
+  --bad: #9b2c1f;
+}
+
+* { box-sizing: border-box; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.shop {
+  display: flex;
+  flex-direction: column;
+  max-width: 720px;
+  height: 100%;
+  margin: 0 auto;
+  padding: 24px 20px 16px;
+  gap: 16px;
+}
+
+.top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 14px;
+  border-bottom: 2px solid var(--ink);
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--soft);
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+h1 {
+  margin: 0;
+  font: 600 34px/1.1 Georgia, "Times New Roman", serif;
+  letter-spacing: -0.01em;
+}
+
+.log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 8px 4px 2px;
+  scrollbar-gutter: stable; /* the scrollbar never sits on a message */
+}
+
+.empty { margin: auto 0; text-align: center; }
+
+.empty-title {
+  margin: 0 0 14px;
+  font: italic 20px Georgia, serif;
+  color: var(--soft);
+}
+
+.starters { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+
+.starter {
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.starter:hover { border-color: var(--crust); color: var(--crust-dark); }
+
+.msg {
+  max-width: 82%;
+  padding: 10px 14px;
+  border-radius: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.msg.user {
+  align-self: flex-end;
+  background: var(--mine);
+  border-bottom-right-radius: 4px;
+}
+
+.msg.assistant {
+  align-self: flex-start;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-bottom-left-radius: 4px;
+}
+
+/* A reply is rendered Markdown, so it lays out as a document. */
+.msg.assistant .text { white-space: normal; }
+.msg.assistant .text > :first-child { margin-top: 0; }
+.msg.assistant .text > :last-child { margin-bottom: 0; }
+
+.msg .text p, .msg .text ul, .msg .text ol, .msg .text blockquote,
+.msg .text pre, .msg .text .table-scroll, .msg .text hr { margin: 0 0 10px; }
+
+.msg .text h1, .msg .text h2, .msg .text h3, .msg .text h4, .msg .text h5, .msg .text h6 {
+  margin: 14px 0 6px;
+  font: 600 17px/1.3 Georgia, "Times New Roman", serif;
+}
+
+.msg .text h1 { font-size: 21px; }
+.msg .text h2 { font-size: 19px; }
+.msg .text h4, .msg .text h5, .msg .text h6 { font-size: 15px; }
+
+.msg .text ul, .msg .text ol { padding-left: 22px; }
+.msg .text li { margin: 2px 0; }
+.msg .text li > ul, .msg .text li > ol { margin: 2px 0; }
+.msg .text li:has(> input[type="checkbox"]) { list-style: none; margin-left: -20px; }
+.msg .text input[type="checkbox"] { margin: 0 6px 0 0; accent-color: var(--crust); }
+
+.msg .text a { color: var(--crust-dark); text-underline-offset: 2px; }
+.msg .text strong { font-weight: 650; }
+.msg .text hr { border: 0; border-top: 1px solid var(--line); }
+
+.msg .text blockquote {
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--line);
+  color: var(--soft);
+}
+
+.msg .text code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--mine);
+  font: 14px/1.4 Consolas, "SFMono-Regular", Menlo, monospace;
+}
+
+.msg .text pre {
+  padding: 10px 12px;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: var(--ink);
+  color: #f6f0e4;
+}
+
+.msg .text pre code { padding: 0; background: none; color: inherit; white-space: pre; }
+
+.table-scroll { overflow-x: auto; }
+
+.msg .text table {
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.msg .text th, .msg .text td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.msg .text [align="right"] { text-align: right; }
+.msg .text [align="center"] { text-align: center; }
+.msg .text th { border-bottom: 2px solid var(--ink); font-weight: 650; }
+.msg .text tr:last-child td { border-bottom: 0; }
+.msg .text td:first-child, .msg .text th:first-child { white-space: normal; min-width: 130px; }
+
+.msg.assistant.writing::after {
+  content: "Writing";
+  color: var(--soft);
+  font-style: italic;
+}
+
+.msg.assistant.looking::after {
+  content: "Looking that up";
+  color: var(--soft);
+  font-style: italic;
+}
+
+.msg.assistant.looking:has(.text:not(:empty))::after { content: " Looking that up"; }
+
+/* A step on the web, in the server's words. A real element, so a screen
+   reader reads it out. */
+.msg .step {
+  margin: 0;
+  color: var(--soft);
+  font-style: italic;
+}
+
+/* A citation mark, and the sources listed under a reply. */
+.msg .text sup.cite { line-height: 0; }
+
+.msg .text .cite a {
+  margin-left: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--mine);
+  color: var(--crust-dark);
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.msg .text .cite a:hover { background: var(--line); }
+
+.sources {
+  margin: 10px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  white-space: normal;
+}
+
+.sources ol, .sources ul { margin: 0; padding-left: 22px; }
+.sources ul { list-style: disc; }
+.sources details { margin-top: 4px; }
+.sources details ul { margin-top: 2px; }
+.sources summary { color: var(--soft); cursor: pointer; }
+.sources li { margin: 2px 0; }
+.sources a { color: var(--crust-dark); text-underline-offset: 2px; }
+.sources .site { color: var(--soft); }
+
+.web-note {
+  margin: 8px 0 0;
+  color: var(--soft);
+  font-size: 13px;
+  font-style: italic;
+  white-space: normal;
+}
+
+.msg.stopped::after {
+  content: " (stopped)";
+  color: var(--soft);
+  font-size: 13px;
+}
+
+.notice {
+  align-self: center;
+  max-width: 90%;
+  padding: 8px 12px;
+  border-left: 3px solid var(--bad);
+  background: #fbeeea;
+  color: var(--bad);
+  font-size: 14px;
+}
+
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+}
+
+.composer:focus-within, .composer.dropping { border-color: var(--crust); }
+.composer.dropping { background: var(--mine); }
+
+.composer .row { display: flex; align-items: flex-end; gap: 8px; }
+
+/* Pictures waiting to be sent with the message. */
+.tray { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 2px 0; }
+
+.chip { position: relative; }
+
+.chip img {
+  display: block;
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.chip button {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ink);
+  color: #fff;
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+/* The web switches. Each is a checkbox in a pill; a pill that is on takes
+   the colour of the composer's focus. */
+.web {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 2px;
+  border: 0;
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--soft);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.switch:hover { border-color: var(--crust); color: var(--crust-dark); }
+.switch:has(input:checked) { border-color: var(--crust); background: var(--mine); color: var(--crust-dark); }
+.switch:has(input:disabled) { opacity: 0.5; cursor: default; }
+.switch:has(input:disabled):hover { border-color: var(--line); color: var(--soft); }
+.switch input { margin: 0; accent-color: var(--crust); }
+
+.switch input:focus-visible {
+  outline: 2px solid var(--crust);
+  outline-offset: 2px;
+}
+
+.icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--soft);
+  cursor: pointer;
+}
+
+.icon:hover { background: var(--mine); color: var(--crust-dark); }
+.icon:disabled { opacity: 0.4; cursor: default; }
+
+/* Pictures inside a message. */
+.pictures { display: flex; flex-wrap: wrap; gap: 6px; }
+.pictures:not(:last-child) { margin-bottom: 8px; }
+.msg .text:empty { display: none; }
+.pictures:has(+ .text:empty) { margin-bottom: 0; }
+
+.pictures img {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  border-radius: 8px;
+}
+
+.pictures img.broken { display: none; }
+
+textarea {
+  flex: 1;
+  min-height: 40px;
+  max-height: 160px;
+  padding: 8px;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+button { font: inherit; }
+
+#send {
+  padding: 9px 18px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--crust);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#send:hover { background: var(--crust-dark); }
+#send:disabled { opacity: 0.5; cursor: default; }
+
+.quiet {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.quiet:hover { border-color: var(--ink); }
+.quiet:disabled { opacity: 0.5; cursor: default; }
+
+/* The composer shows the focus of its textarea with its own border. */
+button:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--crust);
+  outline-offset: 2px;
+}
+
+.dev { color: var(--soft); font-size: 13px; }
+.dev summary { cursor: pointer; }
+.dev p { margin: 8px 0; }
+.dev dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
+.dev dt { font-weight: 600; }
+.dev dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+[hidden] { display: none !important; }
+
+@media (max-width: 520px) {
+  h1 { font-size: 26px; }
+  .msg { max-width: 92%; }
+}

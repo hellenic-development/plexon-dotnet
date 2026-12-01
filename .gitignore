@@ -1,0 +1,15 @@
+# Keys never belong in this repository.
+.env
+*.key
+
+# Notes with a real key, for the checkout they are in. Never committed.
+*.local.txt
+
+# Build and test output
+bin/
+obj/
+.vs/
+*.user
+TestResults/
+*.nupkg
+out/

@@ -1,0 +1,636 @@
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+
+namespace Plexon;
+
+/// <summary>
+/// The stable names of failures: the <c>error</c> field of an error body, or the <c>kind</c> of an
+/// error event on a stream. Branch on them, never on the status or the message:
+/// <c>catch (PlexonException e) when (e.Key == ErrorKey.CreditsExhausted)</c>.
+/// </summary>
+public static class ErrorKey
+{
+    /// <summary>The request has no <c>Authorization: Bearer</c> header.</summary>
+    public const string Unauthorized = "unauthorized";
+
+    /// <summary>The key is unknown or revoked, used on a route it cannot reach, or its account is disabled.</summary>
+    public const string AccessKeyInvalid = "access_key_invalid";
+
+    /// <summary>A company key on the model API with no <c>X-Plexon-Handle</c> header.</summary>
+    public const string HandleRequired = "handle_required";
+
+    /// <summary>A <c>cursor</c> the server did not give out, or one changed on the way.</summary>
+    public const string InvalidCursor = "invalid_cursor";
+
+    /// <summary>A <c>from</c> or <c>to</c> that is not an RFC 3339 time, or a <c>from</c> not before <c>to</c>.</summary>
+    public const string InvalidRange = "invalid_range";
+
+    /// <summary>A customer id outside the shape of a handle.</summary>
+    public const string InvalidCustomer = "invalid_customer";
+
+    /// <summary>A handle that is empty, over 128 characters, or holds a character a handle cannot have.</summary>
+    public const string InvalidHandle = "invalid_handle";
+
+    /// <summary>Pay as you go is not on for your company.</summary>
+    public const string PaygNotEnabled = "payg_not_enabled";
+
+    /// <summary>A call names the clinical model and it is not on for your company (403). Nothing is charged.</summary>
+    public const string ClinicalModelNotEnabled = "clinical_model_not_enabled";
+
+    /// <summary>A company key's call for an account that is disabled.</summary>
+    public const string AccountDisabled = "account_disabled";
+
+    /// <summary>A company key's call with a handle whose account is no longer in your company.</summary>
+    public const string AccountLeftCompany = "account_left_company";
+
+    /// <summary>A company key on a key or card route.</summary>
+    public const string CannotManageKeys = "key_cannot_manage_keys";
+
+    /// <summary>A company key sent a password when it created an account.</summary>
+    public const string CannotSetPassword = "key_cannot_set_password";
+
+    /// <summary>The account is not on pay as you go, or also holds a subscription.</summary>
+    public const string AccessKeyPlan = "access_key_plan";
+
+    /// <summary>A key on a route keys cannot call.</summary>
+    public const string AccessKeyScope = "access_key_scope";
+
+    /// <summary>This kind of call is not offered on pay as you go right now.</summary>
+    public const string FeatureNotIncluded = "feature_not_included";
+
+    /// <summary>The body is not the JSON the route takes, or is too large.</summary>
+    public const string InvalidRequest = "invalid_request";
+
+    /// <summary>An amount that is missing, zero, negative, has three decimals, or is out of range.</summary>
+    public const string InvalidAmount = "invalid_amount";
+
+    /// <summary>A note over 500 characters.</summary>
+    public const string NoteTooLong = "note_too_long";
+
+    /// <summary>A group id that is not one of your company's user groups.</summary>
+    public const string InvalidGroup = "invalid_group";
+
+    /// <summary>The password does not meet the password rules.</summary>
+    public const string WeakPassword = "weak_password";
+
+    /// <summary>A model request the route cannot take, such as a chat body with no messages. Read the message.</summary>
+    public const string ValidationError = "validation_error";
+
+    /// <summary>
+    /// A chat call with a response format the model behind it cannot follow, alone or beside your
+    /// tools (400). It is refused before anything is spent: send the call without the format, or
+    /// without the tools when the message says so.
+    /// </summary>
+    public const string ResponseFormatUnsupported = "response_format_unsupported";
+
+    /// <summary>A clip's prompt is over its limit. <see cref="PlexonException.Limit"/> and <see cref="PlexonException.Count"/> say by how much.</summary>
+    public const string PromptTooLong = "prompt_too_long";
+
+    /// <summary>The model refused the chat request as it was sent.</summary>
+    public const string ProviderRejected = "provider_rejected";
+
+    /// <summary>A song asked for the account's own voice, and the account has none.</summary>
+    public const string VoiceUnavailable = "voice_unavailable";
+
+    /// <summary>The company reserve cannot cover a move; nothing moved.</summary>
+    public const string CompanyBalanceInsufficient = "company_balance_insufficient";
+
+    /// <summary>The account's credits and the pool cannot pay for the call, or a company limit stopped it.</summary>
+    public const string CreditsExhausted = "credits_exhausted";
+
+    /// <summary>A read with a handle nobody has used; nothing was created.</summary>
+    public const string AccountNotFound = "account_not_found";
+
+    /// <summary>An <c>X-Plexon-Group</c> that is not one of your company's user groups; nothing was charged.</summary>
+    public const string GroupNotFound = "group_not_found";
+
+    /// <summary>The conversation is longer than the model can read at once.</summary>
+    public const string ContextWindowExceeded = "context_window_exceeded";
+
+    /// <summary>A body to the hosted tools route over 256 KB.</summary>
+    public const string RequestTooLarge = "request_too_large";
+
+    /// <summary>A method the route does not take, such as a GET to the hosted tools route.</summary>
+    public const string MethodNotAllowed = "method_not_allowed";
+
+    /// <summary>Reference pictures cannot be used right now; no picture was made.</summary>
+    public const string ImageReferencesUnavailable = "image_references_unavailable";
+
+    /// <summary>The account or key is not in your company, does not exist, or is not on pay as you go. It has a space, not an underscore.</summary>
+    public const string NotFound = "not found";
+
+    /// <summary>An account with that email address exists.</summary>
+    public const string EmailTaken = "email_taken";
+
+    /// <summary>The handle already names an account in your company.</summary>
+    public const string HandleTaken = "handle_taken";
+
+    /// <summary>A top-up of a member who is not on pay as you go.</summary>
+    public const string NotPayg = "not_payg";
+
+    /// <summary>The <c>Idempotency-Key</c> was used for a different move.</summary>
+    public const string IdempotencyKeyReused = "idempotency_key_reused";
+
+    /// <summary>The account's credits, or the pool, are held by calls still running.</summary>
+    public const string CreditsInUse = "credits_in_use";
+
+    /// <summary>Too many calls at once to the hosted tools route. <see cref="PlexonException.RetryAfter"/> says when to send again.</summary>
+    public const string RateLimited = "rate_limited";
+
+    /// <summary>A daily limit was reached. <see cref="PlexonException.ResetsAt"/> says when it opens again.</summary>
+    public const string DailyLimitExceeded = "daily_limit_exceeded";
+
+    /// <summary>The server could not finish.</summary>
+    public const string InternalError = "internal_error";
+
+    /// <summary>The server could not finish: the same as <see cref="InternalError"/>, spelled with a space.</summary>
+    public const string InternalErrorSpaced = "internal error";
+
+    /// <summary>The chat model failed or is busy.</summary>
+    public const string ProcessingFailed = "processing_failed";
+
+    /// <summary>A summarizer call failed.</summary>
+    public const string SummarizerFailed = "api_error_summarizer";
+
+    /// <summary>The chat model cannot serve, and waiting will not change that. Do not retry; write to Plexon.</summary>
+    public const string ModelUnavailable = "model_unavailable";
+
+    /// <summary>A chat call with the picture model could not make the picture.</summary>
+    public const string GenerationFailed = "generation_failed";
+
+    /// <summary>The picture route cannot make pictures right now.</summary>
+    public const string ImageFailed = "image_failed";
+
+    /// <summary>Too many pictures at once, or pictures are not available for a while; nothing was made.</summary>
+    public const string ImageBusy = "image_busy";
+
+    /// <summary>A picture request reached the model and no answer came back.</summary>
+    public const string ImageOutcomeUnknown = "image_outcome_unknown";
+
+    /// <summary>The clip route cannot make clips right now.</summary>
+    public const string VideoFailed = "video_failed";
+
+    /// <summary>Clips cannot be made right now; nothing was made.</summary>
+    public const string VideoBusy = "video_busy";
+
+    /// <summary>A clip may have been started and its result did not come back.</summary>
+    public const string VideoOutcomeUnknown = "video_outcome_unknown";
+
+    /// <summary>The song route cannot make songs right now.</summary>
+    public const string MusicFailed = "music_failed";
+
+    /// <summary>The speech could not be made.</summary>
+    public const string TtsFailed = "tts_failed";
+
+    /// <summary>The recording could not be turned into text.</summary>
+    public const string TranscribeFailed = "transcribe_failed";
+
+    /// <summary>The balance could not be read, or credits are not available on Plexon's side right now.</summary>
+    public const string CreditsUnavailable = "credits_unavailable";
+
+    /// <summary>The server is updating.</summary>
+    public const string ServerRestarting = "server_restarting";
+}
+
+/// <summary>
+/// Names the desktop access limit that stopped a call (<see cref="PlexonException.CompanyLimit"/>).
+/// A refusal that arrives on a stream that is already open carries the sentence and no company
+/// limit (<see cref="PlexonException.InStream"/> is then true).
+/// </summary>
+public static class CompanyLimit
+{
+    /// <summary>
+    /// The person's own monthly amount: it stopped the call, either used up or with less left than
+    /// the call needs.
+    /// </summary>
+    public const string Member = "member";
+
+    /// <summary>
+    /// The company's monthly share for the desktop app: it stopped the call, either used up or with
+    /// less left than the call needs.
+    /// </summary>
+    public const string Share = "share";
+
+    /// <summary>Desktop access turned off. It carries no <see cref="PlexonException.ResetsAt"/>.</summary>
+    public const string Off = "off";
+}
+
+/// <summary>
+/// A failure the server reported, either as an HTTP status with an error body or as an error event
+/// on a stream that had already opened. <see cref="Exception.Message"/> is the server's sentence for
+/// a developer; it is not written for an end user, so show your own words chosen by <see cref="Key"/>.
+/// </summary>
+public class PlexonException : Exception
+{
+    /// <summary>Makes an error with a status, a key and the server's sentence.</summary>
+    public PlexonException(int status, string key, string message)
+        : base(message)
+    {
+        Status = status;
+        Key = key ?? "";
+    }
+
+    /// <summary>
+    /// The HTTP status. On a stream it is the status the event carried, or 0 when it carried none.
+    /// </summary>
+    public int Status { get; init; }
+
+    /// <summary>
+    /// Names the failure (<see cref="ErrorKey"/>). It is empty for a stream error with no kind (a
+    /// model that refused a clip, a song or a reading that failed) and for a protocol error of the
+    /// hosted tools route.
+    /// </summary>
+    public string Key { get; init; }
+
+    /// <summary>How long the server asked you to wait, when it said; zero otherwise.</summary>
+    public TimeSpan RetryAfter { get; init; }
+
+    /// <summary>
+    /// Comes with a daily limit, and with a <see cref="CompanyLimit"/> of member or share (the start
+    /// of next month). Null when the server did not say.
+    /// </summary>
+    public DateTimeOffset? ResetsAt { get; init; }
+
+    /// <summary>The window of a daily limit, such as <c>24h</c>.</summary>
+    public string Window { get; init; } = "";
+
+    /// <summary>Comes with a prompt that is too long: the most it may hold.</summary>
+    public int Limit { get; init; }
+
+    /// <summary>Comes with a prompt that is too long: what it held.</summary>
+    public int Count { get; init; }
+
+    /// <summary>
+    /// Comes with <see cref="ErrorKey.CreditsExhausted"/> when one of your company's desktop access
+    /// limits stopped the call (<see cref="Plexon.CompanyLimit"/>), empty otherwise. Only a person's
+    /// own use meets it: a call with a user key the person made themselves. A call with your company
+    /// key never does, and neither does one with a user key your company made: the pool alone bounds
+    /// those.
+    /// </summary>
+    public string CompanyLimit { get; init; } = "";
+
+    /// <summary>Set on a clip whose outcome is unknown and was not counted against the day's limit.</summary>
+    public bool Uncounted { get; init; }
+
+    /// <summary>The JSON-RPC code of a protocol error from the hosted tools route, or 0.</summary>
+    public int RpcCode { get; init; }
+
+    /// <summary>
+    /// True when the stream had opened before the failure. A paid call that failed this way may
+    /// still have been charged.
+    /// </summary>
+    public bool InStream { get; init; }
+
+    /// <summary>
+    /// A one line summary such as <c>plexon: credits_exhausted (402): ...</c>, for logs.
+    /// </summary>
+    public string Summary
+    {
+        get
+        {
+            var b = new StringBuilder("plexon: ");
+            if (Key.Length > 0)
+            {
+                b.Append(Key);
+            }
+            else if (RpcCode != 0)
+            {
+                b.Append(CultureInfo.InvariantCulture, $"tools error {RpcCode}");
+            }
+            else
+            {
+                b.Append("error");
+            }
+            if (Status != 0)
+            {
+                b.Append(CultureInfo.InvariantCulture, $" ({Status})");
+            }
+            if (Message.Length > 0)
+            {
+                b.Append(": ").Append(Message);
+            }
+            return b.ToString();
+        }
+    }
+
+    /// <summary>
+    /// Whether the same call may succeed later without any change on your side. The library never
+    /// retries by itself: a paid model call takes no idempotency key, so decide with what you know
+    /// about the call. An error that came before the stream opened made nothing and charged nothing.
+    /// A daily limit answers false: the call does succeed later, but only after
+    /// <see cref="ResetsAt"/>, which is hours away.
+    /// </summary>
+    public bool Retryable
+    {
+        get
+        {
+            if (RpcCode != 0 && Status == 200)
+            {
+                // A hosted tool that failed on the server: send the call again shortly.
+                return true;
+            }
+            return Key switch
+            {
+                ErrorKey.ServerRestarting or ErrorKey.RateLimited or ErrorKey.CreditsInUse or ErrorKey.ProcessingFailed
+                    or ErrorKey.SummarizerFailed or ErrorKey.InternalError or ErrorKey.InternalErrorSpaced
+                    or ErrorKey.GenerationFailed or ErrorKey.ImageFailed or ErrorKey.ImageBusy or ErrorKey.VideoFailed
+                    or ErrorKey.VideoBusy or ErrorKey.MusicFailed or ErrorKey.TtsFailed or ErrorKey.TranscribeFailed
+                    or ErrorKey.CreditsUnavailable => true,
+                _ => false,
+            };
+        }
+    }
+}
+
+/// <summary>
+/// A stream that stopped before it was complete. A paid call that stopped this way is still
+/// finished and charged by the server; its cost is the debit in the account's history, which
+/// <see cref="PlexonClient.GetAccountHistoryAsync"/> reads with the company key and
+/// <see cref="Account.GetHistoryAsync"/> with the account's own user key.
+/// </summary>
+public class PlexonStreamException : IOException
+{
+    /// <summary>Makes a stream failure with a message and the transport's own exception, if any.</summary>
+    protected PlexonStreamException(string message, Exception? innerException)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
+/// A stream that ended with neither its closing marker nor an error event: the connection was lost
+/// on the way. The transport's exception, when there was one, is the <see cref="Exception.InnerException"/>.
+/// </summary>
+public sealed class PlexonStreamCutException : PlexonStreamException
+{
+    internal const string Text = "plexon: the stream ended before it was complete";
+
+    /// <summary>Makes a cut with no transport exception: the input simply stopped.</summary>
+    public PlexonStreamCutException()
+        : base(Text, null)
+    {
+    }
+
+    /// <summary>Makes a cut around the transport's exception.</summary>
+    public PlexonStreamCutException(Exception? innerException)
+        : base(innerException is null ? Text : Text + ": " + innerException.Message, innerException)
+    {
+    }
+}
+
+/// <summary>
+/// A stream that stayed silent for longer than the client's idle timeout
+/// (<see cref="PlexonClientOptions.IdleTimeout"/>). The same charging rule as a cut applies.
+/// </summary>
+public sealed class PlexonIdleTimeoutException : PlexonStreamException
+{
+    /// <summary>Makes an idle timeout.</summary>
+    public PlexonIdleTimeoutException()
+        : base("plexon: the stream went silent", null)
+    {
+    }
+}
+
+/// <summary>
+/// A handle or a customer id outside the allowed shape: 1 to 128 characters of ASCII letters,
+/// digits and <c>. _ - : @ +</c>. Thrown before any request is sent.
+/// </summary>
+public sealed class PlexonInvalidHandleException : ArgumentException
+{
+    internal PlexonInvalidHandleException(string what, string value, string paramName)
+        : base($"plexon: {what} \"{Printable(value)}\" is not 1 to 128 characters of ASCII letters, digits and . _ - : @ +", paramName)
+    {
+    }
+
+    // The value is shown so the mistake can be found, cut to 128 characters and with every
+    // control character replaced, so a line break in it never starts a new line in a log.
+    private static string Printable(string? value)
+    {
+        value ??= "";
+        if (value.Length > 128)
+        {
+            value = value[..128];
+        }
+        return string.Create(value.Length, value, static (span, v) =>
+        {
+            for (var i = 0; i < v.Length; i++)
+            {
+                // U+0085 is a control character already; the two Unicode line breaks are not.
+                span[i] = char.IsControl(v[i]) || v[i] is (char)0x2028 or (char)0x2029 ? '?' : v[i];
+            }
+        });
+    }
+}
+
+/// <summary>
+/// A call that needs the other kind of key: an account by handle with a user key, or
+/// <see cref="PlexonClient.Self"/> with a company key. Thrown before any request is sent.
+/// </summary>
+public sealed class PlexonWrongKeyException : InvalidOperationException
+{
+    internal PlexonWrongKeyException(string message)
+        : base("plexon: this call needs the other kind of key: " + message)
+    {
+    }
+}
+
+/// <summary>Reads the server's error bodies and error events into a <see cref="PlexonException"/>.</summary>
+internal static class PlexonErrors
+{
+    /// <summary>The most of an error body that is read.</summary>
+    internal const int MaxErrorBody = 1 << 20;
+
+    /// <summary>
+    /// Reads a non-2xx answer. A body that is not Plexon's error shape (the hosted tools route
+    /// answers plain text and JSON-RPC errors for protocol mistakes) is kept as the message.
+    /// </summary>
+    internal static async Task<PlexonException> FromResponseAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        byte[] raw;
+        try
+        {
+            raw = await ReadCappedAsync(response.Content, MaxErrorBody, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or HttpRequestException)
+        {
+            raw = [];
+        }
+        return FromResponse((int)response.StatusCode, response.Headers, raw);
+    }
+
+    internal static PlexonException FromResponse(int status, HttpResponseHeaders headers, byte[] raw)
+    {
+        var headerRetry = TimeSpan.Zero;
+        if (headers.NonValidated.TryGetValues("Retry-After", out var ra))
+        {
+            foreach (var v in ra)
+            {
+                if (int.TryParse(v.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0)
+                {
+                    headerRetry = TimeSpan.FromSeconds(n);
+                }
+                break;
+            }
+        }
+        var whole = Encoding.UTF8.GetString(raw).Trim();
+        if (!TryParseObject(raw, out var body))
+        {
+            return new PlexonException(status, "", whole) { RetryAfter = headerRetry };
+        }
+        string key = "", message;
+        var rpc = 0;
+        if (body.Error is { ValueKind: JsonValueKind.String } s)
+        {
+            key = s.GetString()!;
+            message = body.Message;
+        }
+        else if (body.Error is { ValueKind: JsonValueKind.Object } o
+            && o.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.Number
+            && code.TryGetInt32(out rpc) && rpc != 0)
+        {
+            message = o.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()! : "";
+        }
+        else
+        {
+            rpc = 0;
+            message = whole;
+        }
+        // A retry_after in the body beats the Retry-After header.
+        return body.Build(status, key, message, headerRetry, rpc, inStream: false);
+    }
+
+    /// <summary>Turns the error event of a stream into a <see cref="PlexonException"/>.</summary>
+    internal static PlexonException FromEvent(byte[] data)
+    {
+        if (!TryParseObject(data, out var body))
+        {
+            return new PlexonException(0, "", Encoding.UTF8.GetString(data)) { InStream = true };
+        }
+        var message = body.Error is { ValueKind: JsonValueKind.String } s ? s.GetString()! : "";
+        return body.Build(body.Status, body.Kind, message, TimeSpan.Zero, rpcCode: 0, inStream: true);
+    }
+
+    /// <summary>
+    /// Every field an error body or an error event may carry. <c>error</c> stays raw because the
+    /// hosted tools route answers a JSON-RPC object there. A field of the wrong type is read as absent.
+    /// </summary>
+    private sealed class ErrorBody
+    {
+        public JsonElement? Error;
+        public string Message = "";
+        public string Kind = "";
+        public int Status;
+        public int RetryAfter;
+        public string ResetsAt = "";
+        public string Window = "";
+        public int Limit;
+        public int Count;
+        public bool Uncounted;
+
+        // CompanyLimit is a word where Limit, on the same body, is a number.
+        public string CompanyLimit = "";
+
+        /// <summary>Makes the exception, with this body's own fields beside the given ones.</summary>
+        public PlexonException Build(int status, string key, string message, TimeSpan retryAfter, int rpcCode, bool inStream) => new(status, key, message)
+        {
+            InStream = inStream,
+            RpcCode = rpcCode,
+            RetryAfter = RetryAfter > 0 ? TimeSpan.FromSeconds(RetryAfter) : retryAfter,
+            ResetsAt = ResetsAt.Length > 0
+                && DateTimeOffset.TryParse(ResetsAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null,
+            Window = Window,
+            Limit = Limit,
+            Count = Count,
+            Uncounted = Uncounted,
+            CompanyLimit = CompanyLimit,
+        };
+    }
+
+    private static bool TryParseObject(byte[] raw, out ErrorBody body)
+    {
+        body = new ErrorBody();
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(raw);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                var v = p.Value;
+                switch (p.Name)
+                {
+                    case "error":
+                        body.Error = v.Clone();
+                        break;
+                    case "message":
+                        body.Message = Str(v, body.Message);
+                        break;
+                    case "kind":
+                        body.Kind = Str(v, body.Kind);
+                        break;
+                    case "status":
+                        body.Status = Int(v, body.Status);
+                        break;
+                    case "retry_after":
+                        body.RetryAfter = Int(v, body.RetryAfter);
+                        break;
+                    case "resets_at":
+                        body.ResetsAt = Str(v, body.ResetsAt);
+                        break;
+                    case "window":
+                        body.Window = Str(v, body.Window);
+                        break;
+                    case "limit":
+                        body.Limit = Int(v, body.Limit);
+                        break;
+                    case "count":
+                        body.Count = Int(v, body.Count);
+                        break;
+                    case "uncounted":
+                        body.Uncounted = v.ValueKind == JsonValueKind.True;
+                        break;
+                    case "company_limit":
+                        body.CompanyLimit = Str(v, body.CompanyLimit);
+                        break;
+                }
+            }
+        }
+        return true;
+
+        static string Str(JsonElement v, string fallback) => v.ValueKind == JsonValueKind.String ? v.GetString()! : fallback;
+        static int Int(JsonElement v, int fallback) => v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : fallback;
+    }
+
+    /// <summary>Reads at most <paramref name="max"/> bytes of a body; the rest is left unread.</summary>
+    internal static async Task<byte[]> ReadCappedAsync(HttpContent content, int max, CancellationToken cancellationToken)
+    {
+        var s = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        await using (s.ConfigureAwait(false))
+        {
+            using var ms = new MemoryStream();
+            var buf = new byte[16 * 1024];
+            while (ms.Length < max)
+            {
+                var n = await s.ReadAsync(buf.AsMemory(0, (int)Math.Min(buf.Length, max - ms.Length)), cancellationToken).ConfigureAwait(false);
+                if (n == 0)
+                {
+                    break;
+                }
+                ms.Write(buf, 0, n);
+            }
+            return ms.ToArray();
+        }
+    }
+}

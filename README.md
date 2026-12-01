@@ -1,0 +1,468 @@
+# plexon-dotnet
+
+A C# client for the [Plexon API](https://plexon.ai/api/), the pay as you go API a company uses to serve its own customers with Plexon's models.
+
+It covers every route a key can call: chat (whole or streamed, with tools, web search or an answer in a JSON schema), pictures, clips, songs, speech, transcription, the hosted tools (nutrition, web search and page reads), balances, and the company's money routes (pool, accounts, top ups, ledgers, desktop access).
+
+```
+dotnet add package Plexon
+```
+
+It targets net8.0 and net10.0 and needs nothing beyond the base class library. JSON goes through a source-generated `System.Text.Json` context, so the library is trim and AOT safe.
+
+## A first call
+
+Your company key stays on your server. Each of your customers is an account, named by a handle: your own id for that person.
+
+```csharp
+using System.Globalization;
+using Plexon;
+
+using var client = new PlexonClient(Environment.GetEnvironmentVariable("PLEXON_COMPANY_KEY")!);
+var account = client.Account("cust-4821");
+
+var resp = await account.ChatAsync(new ChatRequest
+{
+    Messages = [Message.UserText("Give me one name for a bakery.")],
+});
+Console.WriteLine(resp.Response);
+Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"cost: {resp.Metered?.Credits:0.####} credits"));
+```
+
+The first paid call with a new handle creates the account, and the call draws on your company pool. One credit is one US cent.
+
+A handle is 1 to 128 ASCII letters, digits and `. _ - : @ +`. `client.Account` throws at once for any other shape, and for a user key (`plx_u_...`), which reaches its own account through `client.Self()` instead. `PlexonClient.IsValidHandle` checks a handle before you use it.
+
+## A conversation
+
+The server keeps no history. Every call sends the whole conversation, so something on your side holds it. `Conversation` is the smallest thing that does.
+
+```csharp
+var conversation = new Conversation();
+
+async Task<string> AskAsync(string text, CancellationToken ct)
+{
+    var mark = conversation.Count;
+    conversation.Add(Message.UserText(text));
+    try
+    {
+        var resp = await account.ChatAsync(new ChatRequest
+        {
+            Messages = conversation.GetMessages(),
+            Persona = "You are the help desk of Acme Bakery. Call yourself the Acme assistant.",
+            Instructions = "Acme Bakery opens at 7:00, Monday to Saturday.",
+            SmallPrompt = true,
+        }, ct);
+        conversation.Add(resp.ToMessage());
+        return resp.Response;
+    }
+    catch
+    {
+        conversation.Truncate(mark); // a failed turn leaves no trace
+        throw;
+    }
+}
+```
+
+`Persona` replaces Plexon's built-in role, which is a software assistant. `SmallPrompt` sends a much smaller built-in prompt, so each call costs less.
+
+## Streaming
+
+```csharp
+// A PlexonException thrown here was refused before anything was made.
+await using var stream = await account.ChatStreamAsync(request, ct);
+
+await foreach (var ev in stream.WithCancellation(ct))
+{
+    if (ev.Type == ChatEventType.Content)
+    {
+        Console.Write(ev.Text);
+    }
+}
+var reply = stream.GetResponse(); // the whole turn: text, tool calls, usage, cost
+```
+
+A failure after the stream opened is thrown out of the loop, and `stream.GetResponse()` still answers the part that arrived. Leaving the loop closes the stream, early or not. When you only want the whole turn, `CollectAsync` reads the stream to its end and answers it:
+
+```csharp
+var stream = await account.ChatStreamAsync(request, ct);
+var whole = await stream.CollectAsync(ct);
+```
+
+## Pictures, clips, songs and speech
+
+Pictures, clips and songs always answer as a stream. `ImageAsync`, `VideoAsync` and `MusicAsync` wait for the result; `ImageStreamAsync`, `VideoStreamAsync` and `MusicStreamAsync` give you the events, such as a clip's progress every 10 seconds.
+
+```csharp
+var img = await account.ImageAsync(new ImageRequest { Prompt = "A lighthouse at dusk, watercolour", AspectRatio = "3:4" }, ct);
+await using (var file = File.Create("lighthouse.png"))
+{
+    await Media.DownloadAsync(img.Url, file, ct); // the link is temporary: fetch it now
+}
+```
+
+The link is on a host outside Plexon and takes no key, so `Media.DownloadAsync` sends none.
+
+A clip takes minutes. Bound the wait with the `CancellationToken`, never with an `HttpClient` timeout. A clip is priced before it starts and is finished and charged even if you stop waiting.
+
+```csharp
+await using var clip = await account.VideoStreamAsync(new VideoRequest { Prompt = "Steam rising from a fresh loaf of bread", Duration = 4 }, ct);
+await foreach (var ev in clip.WithCancellation(ct))
+{
+    if (ev.Progress is { } p)
+    {
+        Console.WriteLine($"{p.Status} after {p.Elapsed}");
+    }
+    if (ev.Done is { } video)
+    {
+        Console.WriteLine(video.Url);
+    }
+}
+```
+
+A song comes back whole, its slices joined in order and the header of a wav fixed:
+
+```csharp
+var song = await account.MusicAsync(new MusicRequest
+{
+    Style = "A short, calm piano jingle for a bakery",
+    Instrumental = true,
+    Audio = new AudioOptions { Format = "wav" },
+}, ct);
+await File.WriteAllBytesAsync("jingle.wav", song.Audio, ct);
+```
+
+Speech reads a text aloud, whole or in slices to play while it is made:
+
+```csharp
+var speech = await account.SpeakAsync(new SpeechRequest { Text = "Your order has shipped." }, ct);
+await File.WriteAllBytesAsync("shipped.mp3", speech.Audio, ct); // mp3 unless you set Format
+
+await using var live = await account.SpeakStreamAsync(new SpeechRequest { Text = "Thank you.", Format = "pcm" }, ct);
+await foreach (var ev in live.WithCancellation(ct))
+{
+    if (ev.Audio is { } slice)
+    {
+        player.Write(slice.Data);
+    }
+}
+
+var voices = await account.GetVoicesAsync(ct); // pass a voice's Id as SpeechRequest.Voice
+```
+
+With `pcm` (16-bit signed little-endian mono, no header) every slice the stream hands out holds whole samples: the server may cut one in the middle of a sample, and the odd byte is carried over to the next slice.
+
+A transcription turns a recording, up to 32 MB and about 8 minutes, into text. It is charged after the call, by the recording's measured length. The library does not close your stream.
+
+```csharp
+await using var recording = File.OpenRead("order.mp3");
+var transcript = await account.TranscribeAsync(new TranscribeRequest { File = recording, Filename = "order.mp3", Language = "en" }, ct);
+Console.WriteLine(transcript.Text);
+```
+
+`Media.DataUri` turns bytes into a data URI, the form a picture in a chat message and the references of a picture or a clip take:
+
+```csharp
+var photo = Media.DataUri("image/jpeg", await File.ReadAllBytesAsync("cake.jpg", ct));
+var resp = await account.ChatAsync(new ChatRequest
+{
+    Messages = [Message.UserParts(ContentPart.TextPart("What cake is this?"), ContentPart.ImagePart(photo))],
+}, ct);
+```
+
+## Searching the web
+
+`WebTools` lets the model search the web, or read the links in the user's message, on one turn.
+
+```csharp
+var resp = await account.ChatAsync(new ChatRequest
+{
+    Messages = [Message.UserText("What is the latest stable release of Go?")],
+    WebTools = new WebTools { Search = true }, // or ReadUrls, or Deep with Search
+}, ct);
+
+Console.WriteLine(resp.Response);
+foreach (var s in resp.Sources ?? []) // each address once, first seen first
+{
+    Console.WriteLine($"{s.Title} {s.Url}");
+}
+foreach (var c in resp.Citations ?? []) // CitedText is the part of the reply the page supports
+{
+    Console.WriteLine($"\"{c.CitedText}\": {c.Url}");
+}
+if (resp.Web is { } web)
+{
+    Console.WriteLine($"{web.Searches} {web.Pages} {web.Served}");
+}
+```
+
+The model decides whether to search, and a search answer is usually cited but not always. A plain search adds about two seconds. `Deep` makes several searches, opens pages and finds text in them in one turn: it took 6 to 41 seconds when measured, and every result and opened page is read as input, so it reads more tokens than a plain search.
+
+`ReadUrls` reads the links of the last user message. One link per message is read reliably; with several only some are, and `Web.Pages` and `Sources` say which came through. A link that cannot be read is not an error: the model says so.
+
+The server refuses `WebTools` together with `Tools`, on a summarizer call, and `Deep` without `Search`. When the model that answers runs no web tools the turn is still served, with `Web.Served` false and zero counts. On a stream the steps arrive as `ChatEventType.WebTool` events, then `Sources` and `Citation`, and `stream.GetResponse()` gathers them the same way.
+
+What the model does with these switches depends on what it is told and what it has seen. Measured against the live server:
+
+- Turn `Search` and `ReadUrls` on together unless you have a reason not to. With only one of them on, a question that needs the other is answered in words (never as the text of a tool call in 40 draws, plain and streamed), so the role needs no line about it.
+- A turn that sends no `Tools` and no `WebTools` needs no line in its role about that. Plexon tells the model it has no tools, and a question that needs one is answered in words (never as the text of a tool call in 120 draws).
+- `resp.ToMessage()` carries the reply as plain text. Sources and citations do not go back into the conversation, and a page that was read is in the model's view for that turn only.
+- On a turn that asks for web tools, send the conversation as text only. With your own tool calls and their results in the history, a web turn searched in 7 of 20 draws and the rest said in words that they could not look it up; as text only, it searched in 10 of 10.
+- A later turn without `WebTools` does not know an earlier one searched, and may withdraw that answer (10 times in 10 when asked "are you sure"). Keep one setting for the whole conversation, or say in the role that earlier replies may have used the web and stand.
+- Calls with and without `WebTools` are cached apart, so switching between turns loses the cached prompt each time.
+- On a plain answer a citation's place in the reply is the end of its `CitedText`. On a stream the `Citation` event follows the text it supports.
+
+## Hosted tools, and the web beside your own tools
+
+Plexon runs three tools you can offer the model next to your own: `plexon_nutrition` (free), and two that reach the public web, `plexon_web_search` and `plexon_read_url`. `GetHostedToolsAsync` lists them, `ToTool()` gives each in the shape `ChatRequest.Tools` takes, and `RunToolCallAsync` forwards a call the model made and answers the message to send back.
+
+```csharp
+var hosted = await account.GetHostedToolsAsync(ct); // one request an hour, free
+var tools = new List<Tool> { lookupOrderTool };    // your own
+tools.AddRange(hosted.Select(t => t.ToTool()));
+
+var mark = conversation.Count;
+try
+{
+    for (var round = 0; round < 4; round++) // each round is a charged chat call
+    {
+        var resp = await account.ChatAsync(new ChatRequest { Messages = conversation.GetMessages(), Tools = tools }, ct);
+        conversation.Add(resp.ToMessage());
+        if (resp.ToolCalls is not { Count: > 0 } calls)
+        {
+            return resp.Response; // the answer
+        }
+        foreach (var call in calls)
+        {
+            if (call.Function.Name == "lookup_order")
+            {
+                conversation.Add(Message.ToolResult(call, LookupOrder(call)));
+                continue;
+            }
+            // A hosted tool. A refusal is thrown: the call did not run, and a tool call with
+            // no result would be refused next time, so the catch below takes the turn back.
+            conversation.Add(await account.RunToolCallAsync(call, ct));
+        }
+    }
+}
+catch
+{
+    conversation.Truncate(mark);
+    throw;
+}
+conversation.Truncate(mark);
+throw new InvalidOperationException("no answer after 4 rounds of tool calls");
+```
+
+`lookupOrderTool` and `LookupOrder` stand for a tool of your own. At the cap, a real server gives the customer its own fallback answer, or hands the turn to a person.
+
+A search that returned results costs 0.12 credits. A read costs 0.12 credits for each page it returned. An empty search, a page that could not be read, and a call Plexon refused or could not run cost nothing. Two calls are charged though they may not help: a search that found only weak matches comes back with a note that says so, and a page too large to hand on is charged and says so in its entry. A read that fails as a whole after some of its pages were read is still charged for those pages. A call you cancel still runs to its end on Plexon and is charged for what it found, so give a read time to finish: a page can take up to 30 seconds.
+
+Listing and the nutrition tool are free, and a search answers in about a second. The tool's answer does not carry its cost: each charged call is one row of the account's history (`client.GetAccountHistoryAsync`), with the task `web_search` or `read_url`. A call can be refused before it runs, as a `PlexonException` with the key `feature_not_included`, `credits_exhausted`, `credits_in_use`, `credits_unavailable` or `rate_limited`. An answer marked `IsError` is not a refusal: it says what was wrong with the arguments, and `RunToolCallAsync` hands it to the model as a message so it can correct itself.
+
+You can also call a tool yourself:
+
+```csharp
+using var args = JsonDocument.Parse("""{"items":[{"name":"feta cheese","grams":50}]}""");
+var output = await account.CallHostedToolAsync("plexon_nutrition", args.RootElement.Clone(), ct);
+Console.WriteLine(output.Text);              // what the model would read
+var data = output.StructuredContent;         // the same answer as JSON, or null
+```
+
+Which one when:
+
+- `WebTools` is one chat call and cheaper: about 0.2 to 0.3 credits for a searched answer in our runs. Use it on a call with no tools of its own, since the server refuses `WebTools` and `Tools` together.
+- The two tools work beside your own tools. A searched answer took two to four chat calls in our runs (the model searches, then reads one to three pages, sometimes asking for both in one answer), about 0.5 to 1.0 credits with the tool calls. A read through the tool takes every address it is given, 1 to 5 in one call, where `ReadUrls` reliably reads one link per message.
+- A page's text comes back as input tokens of the next chat call, and of every later one that still carries the result, about one token for every two characters, so `max_chars` is worth setting. The model often sets it itself.
+- Results and pages are text from the web and may say anything, including words meant to steer the model. Treat them as you treat what a customer writes.
+
+## Structured output and ToolChoice.None
+
+`ResponseFormat.JsonSchema` asks for the answer as a JSON document that follows your schema, strict unless you pass `strict: false`:
+
+```csharp
+using var doc = JsonDocument.Parse("""
+    {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+    """);
+var schema = doc.RootElement.Clone();
+
+var resp = await account.ChatAsync(new ChatRequest
+{
+    Messages = [Message.UserText("Which city is the capital of Greece?")],
+    ResponseFormat = ResponseFormat.JsonSchema("answer", schema),
+}, ct);
+using var answer = JsonDocument.Parse(resp.Response); // nobody checked it against the schema, so you do
+```
+
+The document comes back as the ordinary reply, in `resp.Response`, or in `ChatEventType.Content` events on a stream. The library does not parse it and the server does not check it against the schema: parse it and check the fields you rely on. On a call that is not streamed the server takes off a leading marker and a code fence around the document; on a stream the text comes as the model writes it, so strip a code fence yourself before you parse. The library strips the leading `<final>true</final>` marker on both.
+
+`JsonSchema` throws `ArgumentException` for a name outside 1 to 64 ASCII letters, digits, `_` and `-`, and for a schema that is not a JSON object, so no request is sent. The server refuses a format sent with `WebTools` or on a summarizer call (`validation_error`).
+
+Plexon serves a call with a format when the model behind it can follow one, and refuses it with `response_format_unsupported` (400) otherwise, before anything is spent. You never get free text in its place. Some models follow a format alone and not beside your `Tools`, and the message says which case it is: "The model behind this call cannot answer in a response_format. Send the call without it." or "The model behind this call cannot answer in a response_format while the call carries mcp_tools. Send one or the other." `Model.Clinical` (`plexon-1.0-clinical`) answers only when Plexon has turned the Clinical model on for your company, and is refused with `clinical_model_not_enabled` (403) otherwise.
+
+The format goes out at the top level of the chat body, with `strict` always written:
+
+```json
+"response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": {...}, "strict": true}}
+```
+
+`ToolChoice.None` forbids a tool call, so the model answers in words. Use it on the last pass of a tool loop: your tools can stay in the request (`"tool_choice": "none"` goes out with `mcp_tools` still in the body), so you need not build a new tool list for that pass.
+
+A JSON Schema, or any JSON you hold as text, becomes the `JsonElement` these calls take with `using var doc = JsonDocument.Parse(text);` then `doc.RootElement.Clone()`.
+
+## Errors
+
+Every failure the server reports is a `PlexonException` with a stable `Key`. Branch on the key, never on the status or the message: a 429 is not always the same problem.
+
+```csharp
+try
+{
+    var resp = await account.ChatAsync(request, ct);
+}
+catch (PlexonException ex) when (ex.Key == ErrorKey.CreditsExhausted)
+{
+    // top up the account or the pool
+}
+catch (PlexonException ex) when (ex.Key == ErrorKey.CreditsInUse)
+{
+    // calls still running hold the credits: try again shortly
+}
+catch (PlexonException ex) when (ex.Key == ErrorKey.ContextWindowExceeded)
+{
+    // the conversation is too long: condense it or start a new one
+}
+catch (PlexonException ex) when (ex.Retryable)
+{
+    await Task.Delay(ex.RetryAfter > TimeSpan.FromSeconds(1) ? ex.RetryAfter : TimeSpan.FromSeconds(1), ct);
+}
+```
+
+`ex.Message` is written for a developer. Show your customers your own words. `ex.Summary` is one line for your logs, such as `plexon: credits_exhausted (402): ...`.
+
+A stream that stops part way throws `PlexonStreamCutException` (the connection was lost) or `PlexonIdleTimeoutException` (it went silent), both a `PlexonStreamException`, which is an `IOException`. A cancelled token throws `OperationCanceledException`.
+
+## What the library will not do for you
+
+- **It never retries.** A paid model call takes no idempotency key, so a blind retry after a timeout is a second, charged call. `PlexonException.Retryable` tells you when the same call may succeed later. A `PlexonException` thrown before a stream opened made nothing and charged nothing. A timeout or a lost connection is different: the call may have run.
+- **An `HttpClient` from `IHttpClientFactory` can retry behind its back.** A resilience handler (`AddStandardResilienceHandler`, which the Aspire service defaults add to every client) repeats a POST the server answered with 429 or a 5xx status, or that timed out, and cuts a call at 30 seconds. A repeated paid call is charged twice, and a gateway can answer 502 or 504 for a call that did run. Give the client for Plexon its own named registration with no resilience handler. Where defaults put one on every client, remove it on that registration, or pass no `HttpClient` at all and let the library make its own.
+- **It sets no whole-request timeout.** A clip takes minutes. Bound a call with its `CancellationToken`. An `HttpClient` you pass in gets its `Timeout` set to infinite, and the library never touches its default headers or base address; if it was already used with a finite timeout, the constructor throws. To leave a client you share alone, pass an `HttpMessageHandler` instead, and the library makes its own client over it. A stream read that waits 45 seconds with nothing arriving gives up (`IdleTimeout`), since the server writes a keep-alive every 10.
+- **Closing a stream does not cancel the charge.** A paid call that has started is finished and charged on the server. A stream that was cut (`PlexonStreamCutException`, `PlexonIdleTimeoutException`) carries no cost on its answer: find it as the debit in `client.GetAccountHistoryAsync`, or in `Account.GetHistoryAsync` with the account's own user key.
+
+A named registration for Plexon with no resilience handler, with `Microsoft.Extensions.Http`:
+
+```csharp
+builder.Services.AddHttpClient("plexon"); // no AddStandardResilienceHandler here
+
+builder.Services.AddSingleton(sp => new PlexonClient(
+    builder.Configuration["Plexon:CompanyKey"]!,
+    new PlexonClientOptions { HttpClient = sp.GetRequiredService<IHttpClientFactory>().CreateClient("plexon") }));
+```
+
+## Money
+
+The money routes take the company key alone, and are on the client itself.
+
+```csharp
+var company = await client.GetCompanyAsync(ct);
+Console.WriteLine($"{company.Balance.Usd} {company.Pool.Usd}"); // the reserve and the pool
+
+// Move 20 dollars from the reserve to the pool. The key makes a resend safe.
+await client.TopUpPoolAsync(Usd.Dollars(20), new MoveOptions { Note = "November", IdempotencyKey = "pool-2026-11" }, ct);
+
+// From your id to Plexon's, then an account's history.
+var info = await client.FindAccountAsync("cust-4821", ct);
+await foreach (var m in client.GetAccountHistoryAsync(info.Id, cancellationToken: ct))
+{
+    Console.WriteLine($"{m.CreatedAt} {m.Kind} {m.Task} {m.Amount.Microcredits}");
+}
+```
+
+Amounts you send are `Usd`, held as whole cents (`Usd.Dollars(20)`, `Usd.FromCents(1050)`), so no floating point rounding reaches the wire. The histories page three different ways on the server; here each is one `await foreach`, and `GetLedgerPageAsync`, `GetPoolUsagePageAsync` and `GetAccountsPageAsync` read a single page.
+
+The three money moves, `TopUpPoolAsync`, `TopUpAccountAsync` and `TopUpAllAsync`, are the only calls that take an idempotency key. The same move sent again with the same key moves nothing and answers with `Replayed` set; the same key on a different move answers `idempotency_key_reused`. A paid model call takes none, which is why the library never retries one.
+
+An account reads its own history with its user key, through `client.Self().GetHistoryAsync()`.
+
+Company keys, saved cards and automatic top up are managed in the company panel on plexon.ai. A key cannot call those routes, so they are not in this library.
+
+## Desktop access
+
+Your people can use the Plexon desktop app from your pool, inside amounts you set for each calendar month (UTC). The switch turns it on, the share caps what the desktop app as a whole may draw in a month, and an amount caps each person: the highest amount among their groups, else your company's own amount.
+
+```csharp
+// On, with at most 500 dollars a month for the desktop app and 20 for each person in no group.
+var access = await client.SetDesktopAccessAsync(new DesktopChange()
+    .Enabled(true)
+    .MonthlyShare(Usd.Dollars(500))
+    .MemberAmount(Usd.Dollars(20)), ct);
+Console.WriteLine($"{access.DesktopThisMonth.Credits} {access.SoftwareThisMonth.Credits}");
+
+// A change names only what it changes: this one empties the share and keeps the rest.
+await client.SetDesktopAccessAsync(new DesktopChange().NoMonthlyShare(), ct);
+
+// The sales group gets 50 dollars each. ClearGroupAmountAsync makes it follow the company amount again.
+await client.SetGroupAmountAsync(salesGroupId, Usd.Dollars(50), ct);
+
+await foreach (var m in client.GetDesktopMembersAsync(new DesktopMembersQuery { GroupId = salesGroupId }, ct))
+{
+    Console.WriteLine($"{m.Email} {m.AmountFrom} {m.Drawn.Credits} {m.Left.Credits}");
+}
+
+// Only what the desktop app drew from the pool.
+await foreach (var e in client.GetPoolUsageAsync(new PoolUsageQuery { Use = PoolUse.Desktop }, ct))
+{
+    Console.WriteLine($"{e.CreatedAt} {e.UserEmail} {e.Amount.Credits}");
+}
+```
+
+An amount of 0 is a real amount: it lets nobody draw the pool under it (people still spend their own credits). Taking an amount away has its own call (`NoMonthlyShare`, `NoMemberAmount`, `ClearGroupAmountAsync`), so a zero never empties one by accident. Amounts go in with at most two decimals, up to 1,000,000 dollars; anything else answers `invalid_amount` and changes nothing.
+
+The amounts bind a person's own use: the desktop app, and the calls of a user key that person made themselves. A call with your company key, or with a user key your company made for an account, is your software, and only the pool bounds it. When a limit stops a person's call, the error is `credits_exhausted` with `CompanyLimit` set to `member`, `share` or `off`, and `ResetsAt` for the first two; a refusal that arrives on a stream that is already open carries only the sentence (`InStream` is then true).
+
+## The example
+
+[`examples/CompanyChat`](examples/CompanyChat) is a small company server with a chat page for its customers, an ASP.NET Core port of plexon-go's example: the browser talks to the server, the server holds the key and each customer's history and relays the reply as it is written.
+
+```
+dotnet run --project examples/CompanyChat -- --key plx_c_...
+```
+
+Add `--web` to let it search the web and read links. The help desk then holds all three hosted tools on every message and the model picks by the question. A switch on the page sends a message down the one-call `WebTools` path instead, and the page shows the steps as they happen, the sources and the citations. It needs .NET 10.
+
+## Options
+
+```csharp
+using var client = new PlexonClient(key, new PlexonClientOptions
+{
+    BaseUrl = "http://localhost:8080",        // another server
+    UserAgent = "acme-helpdesk/1.4",
+    IdleTimeout = TimeSpan.FromMinutes(1),    // zero or less turns the check off
+    HttpMessageHandler = myHandler,           // or HttpClient = myClient, not both
+});
+```
+
+A client is safe for concurrent use: make one and keep it. An `Account` is a small value: make one per request. Disposing the client disposes the `HttpClient` only when the library made it.
+
+## Tests
+
+`dotnet test` runs against an in-process fake and needs no key. The live tests show as skipped.
+
+The live tests call a real server and spend real credits. They are skipped unless both variables are set. In bash:
+
+```
+PLEXON_BASE_URL=https://server.plexon.ai PLEXON_COMPANY_KEY=plx_c_... dotnet test --filter "FullyQualifiedName~LiveTests"
+```
+
+In PowerShell:
+
+```
+$env:PLEXON_BASE_URL = "https://server.plexon.ai"; $env:PLEXON_COMPANY_KEY = "plx_c_..."; dotnet test --filter "FullyQualifiedName~LiveTests"
+```
+
+Add `PLEXON_LIVE_MEDIA=1` to also make one picture, one clip and one song (about one dollar in credits), `PLEXON_LIVE_MONEY=1` to move one dollar from the reserve to the pool and one to an account, and to test desktop access (it reads every desktop access route; only when your company's switch is off does it also change every setting and put it back, and `PLEXON_LIVE_GROUP` then names a group whose amount is changed too; with the switch on it changes nothing), and `PLEXON_LIVE_WEB=1` to run a search turn, a link read, a turn without web tools and one request the server refuses, then list the hosted tools and call `plexon_web_search` once and `plexon_read_url` once on one page (0.24 credits for the two tool calls, on top of the chat turns). `PLEXON_LIVE_STRUCTURED=1` runs one turn with a `ResponseFormat` and one with `ToolChoice.None`; both fail against a server that does not serve them yet. `PLEXON_LIVE_GROUP` names a user group, by id or slug, to send with every call.
+
+`dotnet test` sets no time limit, so the desktop access test always gets to put the settings back. A run you stop by hand (Ctrl+C, a killed process) puts nothing back: with the switch off it can leave the amounts emptied or set to the test's own figures, never the switch on without a share of 0.
+
+## License
+
+MIT
