@@ -1,4 +1,6 @@
 using System.Net;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Plexon.Tests.Fake;
 using static Plexon.Tests.ErrorTests;
 
@@ -390,4 +392,24 @@ public class ClientTests
 
     [Fact]
     public void VersionIsThePackageVersion() => Assert.Equal("0.0.1", PlexonClient.Version);
+
+    // The README's registration with IHttpClientFactory, run once: the client it registers carries
+    // the configured key and sends through the named client. The test only puts the fake under it.
+    [Fact]
+    public async Task ReadmeHttpClientSampleRuns()
+    {
+        using var fs = new FakeServer();
+        fs.On("GET /auth/company/payg", FakeServer.Json(200, MoneyTests.CompanyJson));
+        var config = new ConfigurationBuilder().AddInMemoryCollection([new("Plexon:CompanyKey", CompanyKey)]).Build();
+        var builder = new SampleBuilder(config);
+        ReadmeSamples.NamedHttpClient(builder);
+        builder.Services.AddHttpClient("plexon").ConfigurePrimaryHttpMessageHandler(() => fs.Handler);
+
+        using var sp = builder.Services.BuildServiceProvider();
+        var client = sp.GetRequiredService<PlexonClient>();
+        Assert.Same(client, sp.GetRequiredService<PlexonClient>());
+        var co = await client.GetCompanyAsync();
+        Assert.Equal(230000, co.Balance.Credits);
+        Assert.Equal("Bearer " + CompanyKey, fs.Last().Header("Authorization"));
+    }
 }

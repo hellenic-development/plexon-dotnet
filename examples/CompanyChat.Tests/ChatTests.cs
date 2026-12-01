@@ -290,10 +290,16 @@ public sealed class ChatTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var answer = FakePlexon.Stream("""data:{"type":"content","content":"We open at 7:00."}""", "data:[DONE]");
+        var calls = 0;
         shop.Fake.On("POST /api/v1/chat", async (req, ct) =>
         {
-            entered.TrySetResult();
-            await release.Task.WaitAsync(ct);
+            // Only the first turn waits: a second one that got through answers at once, and the
+            // test reads its 200 instead of hanging.
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
             return await answer(req, ct);
         });
         var v = shop.NewVisitor();

@@ -843,6 +843,38 @@ public class MoneyTests
         }
         Assert.Equal(["a", "b"], ids);
         Assert.Equal("limit=2&offset=2", fs.Last().Query);
+
+        fs.On("GET /auth/company/payg/desktop/members",
+            FakeServer.Json(200, """{"members":[null,{"user_id":"a"}],"total":3}"""),
+            FakeServer.Json(200, """{"members":[{"user_id":"b"}],"total":3}"""));
+        var members = new List<string>();
+        await foreach (var m in c.GetDesktopMembersAsync(new DesktopMembersQuery { Limit = 2 }))
+        {
+            members.Add(m.UserId);
+        }
+        Assert.Equal(["a", "b"], members);
+        Assert.Equal("limit=2&offset=2", fs.Last().Query);
+    }
+
+    // A full ledger page of only null rows keeps no row, so the cursor cannot move: the walk ends
+    // there instead of asking for the same page again. The second answer, a short page, is the cap
+    // that ends a walk that would go on.
+    [Fact]
+    public async Task ALedgerPageOfOnlyNullsEndsTheWalk()
+    {
+        using var fs = new FakeServer();
+        fs.On("GET /auth/company/payg/ledger",
+            FakeServer.Json(200, """{"entries":[""" + string.Join(",", Enumerable.Repeat("null", 200)) + "]}"),
+            FakeServer.Json(200, """{"entries":[{"id":7,"kind":"to_pool"}]}"""));
+        using var c = fs.NewClient(CompanyKey);
+
+        var ids = new List<long>();
+        await foreach (var e in c.GetLedgerAsync())
+        {
+            ids.Add(e.Id);
+        }
+        Assert.Empty(ids);
+        Assert.Single(fs.Requests);
     }
 
     // As Go leaves a zero time out of the query.

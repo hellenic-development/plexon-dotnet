@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
@@ -29,6 +30,16 @@ internal sealed class SchemaRefusedException(string text) : Exception(text)
 
     internal static SchemaRefusedException NotSchema(string ptr) =>
         new($"schema at {(ptr.Length == 0 ? "(root)" : ptr)} is not an object or a boolean");
+
+    internal static SchemaRefusedException TooDeep() =>
+        new($"schema is nested deeper than {CompiledSchema.MaxSchemaDepth.ToString(CultureInfo.InvariantCulture)} levels");
+
+    /// <summary>
+    /// The text of a walk that ran out of stack: a long chain of <c>$ref</c> recurses once per hop.
+    /// Go's stack grows, so Go has no such text; .NET's does not, and a stack overflow kills the
+    /// process, so every recursive walk here checks the stack first.
+    /// </summary>
+    internal const string ChainedTooDeepText = "schema references are chained too deep to check";
 }
 
 /// <summary>
@@ -43,6 +54,12 @@ internal sealed class CompiledSchema
     /// <summary>The deepest nesting of objects and arrays a document may have.</summary>
     internal const int MaxDepth = 64;
 
+    /// <summary>
+    /// The deepest nesting of objects and arrays a schema may have, the outermost one being level 1.
+    /// The same limit as Go's, and the depth <see cref="JsonValue.SchemaOptions"/> reads.
+    /// </summary>
+    internal const int MaxSchemaDepth = 512;
+
     private readonly SchemaNode root;
 
     private CompiledSchema(SchemaNode root) => this.root = root;
@@ -53,27 +70,44 @@ internal sealed class CompiledSchema
     /// </summary>
     internal static CompiledSchema Compile(JsonElement schema)
     {
+        if (schema.ValueKind == JsonValueKind.Undefined)
+        {
+            throw SchemaRefusedException.NotSchema("");
+        }
         // The schema is read again from its raw text, so it goes through the same decoding as a
         // document: a duplicate member name keeps its last value, as Go's map does, and every
         // number keeps its literal. The raw text keeps any comment or trailing comma the caller's
         // parse allowed, so the schema has its own lenient reader options; documents stay strict.
-        if (schema.ValueKind == JsonValueKind.Undefined
-            || !JsonValue.TryParse(schema.GetRawText(), JsonValue.SchemaOptions, out var doc))
+        // The depth is a property of the whole text, so it is refused before the parse and before
+        // any keyword, as in Go. Comments are skipped by that count, as the parse skips them.
+        var raw = schema.GetRawText();
+        if (TooDeep(raw, MaxSchemaDepth, skipComments: true))
+        {
+            throw SchemaRefusedException.TooDeep();
+        }
+        if (!JsonValue.TryParse(raw, JsonValue.SchemaOptions, out var doc))
         {
             throw SchemaRefusedException.NotSchema("");
         }
-        var c = new SchemaCompiler(doc);
-        var root = c.CompileNode(doc, "");
-        // Link every $ref. A target that the walk did not reach (a position inside a definition
-        // that is not itself a schema keyword) is compiled here, which may add references of its
-        // own, so the list can grow while it is walked.
-        for (var i = 0; i < c.Pending.Count; i++)
+        try
         {
-            var p = c.Pending[i];
-            p.Node.Ref = c.CompileNode(p.Raw, p.Target);
+            var c = new SchemaCompiler(doc);
+            var root = c.CompileNode(doc, "");
+            // Link every $ref. A target that the walk did not reach (a position inside a definition
+            // that is not itself a schema keyword) is compiled here, which may add references of its
+            // own, so the list can grow while it is walked.
+            for (var i = 0; i < c.Pending.Count; i++)
+            {
+                var p = c.Pending[i];
+                p.Node.Ref = c.CompileNode(p.Raw, p.Target);
+            }
+            c.FindLoop();
+            return new CompiledSchema(root);
         }
-        c.FindLoop();
-        return new CompiledSchema(root);
+        catch (InsufficientExecutionStackException)
+        {
+            throw new SchemaRefusedException(SchemaRefusedException.ChainedTooDeepText);
+        }
     }
 
     /// <summary>
@@ -86,7 +120,7 @@ internal sealed class CompiledSchema
         {
             return Whole("empty answer");
         }
-        if (TooDeep(text))
+        if (TooDeep(text, MaxDepth, skipComments: false))
         {
             return Whole("nested deeper than 64 levels");
         }
@@ -95,7 +129,15 @@ internal sealed class CompiledSchema
             return Whole("not a JSON document");
         }
         var r = new CheckRun(MaxProblems, []);
-        r.Eval(root, doc, "", "");
+        try
+        {
+            r.Eval(root, doc, "", "");
+        }
+        catch (InsufficientExecutionStackException)
+        {
+            // The walk ran out of stack partway: the problems found so far are not the answer.
+            return Whole(SchemaRefusedException.ChainedTooDeepText);
+        }
         return r.Problems;
 
         static SchemaProblem[] Whole(string message) => [new SchemaProblem { Message = message }];
@@ -103,16 +145,35 @@ internal sealed class CompiledSchema
 
     /// <summary>
     /// Scans the text, before any parse, for objects and arrays nested deeper than
-    /// <see cref="MaxDepth"/>. Brackets inside string literals do not count. The counter is not
-    /// floored: stray closing brackets take it below zero, and it is compared as it stands. Every
-    /// character the scan looks at is ASCII, so UTF-16 code units give what Go's bytes give.
+    /// <paramref name="limit"/>. Brackets inside string literals do not count, nor, with
+    /// <paramref name="skipComments"/>, inside a <c>//</c> or <c>/* */</c> comment (a schema's raw
+    /// text keeps the comments the caller's parse skipped; a document allows none). The counter is
+    /// not floored: stray closing brackets take it below zero, and it is compared as it stands.
+    /// Every character the scan looks at is ASCII, so UTF-16 code units give what Go's bytes give.
     /// </summary>
-    private static bool TooDeep(string text)
+    private static bool TooDeep(string text, int limit, bool skipComments)
     {
         int depth = 0, backslashes = 0;
         var inString = false;
-        foreach (var b in text)
+        for (var i = 0; i < text.Length; i++)
         {
+            var b = text[i];
+            if (skipComments && !inString && b == '/' && i + 1 < text.Length)
+            {
+                if (text[i + 1] == '/')
+                {
+                    // The parser ends a line comment at a CR as well as at an LF.
+                    var end = text.AsSpan(i + 2).IndexOfAny('\r', '\n');
+                    i = end < 0 ? text.Length : i + 2 + end;
+                    continue;
+                }
+                if (text[i + 1] == '*')
+                {
+                    var end = text.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                    i = end < 0 ? text.Length : end + 1;
+                    continue;
+                }
+            }
             if (inString)
             {
                 if (b == '\\')
@@ -135,7 +196,7 @@ internal sealed class CompiledSchema
                     break;
                 case '{' or '[':
                     depth++;
-                    if (depth > MaxDepth)
+                    if (depth > limit)
                     {
                         return true;
                     }
@@ -287,6 +348,7 @@ internal sealed class SchemaCompiler(object? doc)
     /// <summary>Compiles the schema at <paramref name="ptr"/>, once: a second call answers the same node.</summary>
     internal SchemaNode CompileNode(object? v, string ptr)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         if (nodes.TryGetValue(ptr, out var known))
         {
             return known;
@@ -664,6 +726,7 @@ internal sealed class SchemaCompiler(object? doc)
 
         void Visit(SchemaNode n)
         {
+            RuntimeHelpers.EnsureSufficientExecutionStack();
             state[n] = OnPath;
             path.Add(n);
             refAt.Add(false);
@@ -742,6 +805,7 @@ internal sealed class CheckRun(int limit, Dictionary<(SchemaNode Alt, string Pat
     /// </summary>
     internal void Eval(SchemaNode n, object? v, string path, string via)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         if (Full || n.Always)
         {
             return;
@@ -920,11 +984,12 @@ internal static class JsonValue
     /// <summary>
     /// The reader of a schema. Its text is the raw text of a <see cref="JsonElement"/> the caller
     /// parsed, so it is JSON under whatever options the caller chose: comments and trailing commas
-    /// are skipped, and the depth goes as far as a caller's own parse may reasonably go.
+    /// are skipped, and the depth goes to <see cref="CompiledSchema.MaxSchemaDepth"/>, which the
+    /// compile checks before it reads.
     /// </summary>
     internal static readonly JsonReaderOptions SchemaOptions = new()
     {
-        MaxDepth = 512,
+        MaxDepth = CompiledSchema.MaxSchemaDepth,
         CommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
     };

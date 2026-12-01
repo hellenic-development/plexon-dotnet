@@ -50,7 +50,11 @@ public sealed class ByNameOrderer : ITestCaseOrderer
 ///                           tool_choice none (a server that does not serve them fails both),
 ///                           and one report turn with a larger schema that logs whether the
 ///                           answer matched and, when it did not, sends one repair request
-///                           (one or two charged calls; it never fails on a mismatch)
+///                           (one or two charged calls; it never fails on a mismatch),
+///                           and one repair turn: an answer to schema A is checked against
+///                           schema B, which adds a required member, and the repair request is
+///                           sent (two charged calls; a second answer that misses B is reported,
+///                           not failed)
 /// </code>
 /// A test that moves money or makes media is skipped by its attribute unless its own switch is
 /// set, and checks the switch again as its first line. The key is read from the environment and
@@ -1002,21 +1006,85 @@ public class LiveTests(ITestOutputHelper output)
         {
             output.WriteLine($"problem after repair: {p}");
         }
+    }
 
-        static async Task<(ChatResponse? Resp, PlexonSchemaMismatchException? Mismatch)> ChatOrMismatch(Account acct, ChatRequest req, CancellationToken ct)
+    /// <summary>
+    /// Go's TestLive16RepairRequest. It proves the repair request against a real server without
+    /// tricking the model: an answer that matches schema A is checked against schema B, which adds
+    /// one required member, and the repair request built from that mismatch is sent. It only reports
+    /// whether the second answer matches B. It fails on a transport or server error, or when the
+    /// library does not call the first answer a mismatch of B.
+    /// </summary>
+    [LiveFact("PLEXON_LIVE_STRUCTURED")]
+    public async Task Live16_RepairRequest()
+    {
+        using var c = Client();
+        var acct = LiveAccount(c);
+        var ct = Within(TimeSpan.FromMinutes(5));
+        // The keys in Go's order: json.Marshal writes a map's keys sorted.
+        var schemaA = Json("""{"additionalProperties":false,"properties":{"flavour":{"type":"string"},"price":{"minimum":0,"type":"number"},"product":{"type":"string"}},"required":["product","flavour","price"],"type":"object"}""");
+        var schemaB = Json("""{"additionalProperties":false,"properties":{"confidence":{"maximum":100,"minimum":0,"type":"integer"},"flavour":{"type":"string"},"price":{"minimum":0,"type":"number"},"product":{"type":"string"}},"required":["product","flavour","price","confidence"],"type":"object"}""");
+        ChatRequest Ask(ResponseFormat f)
         {
-            try
-            {
-                return (await acct.ChatAsync(req, ct), null);
-            }
-            catch (PlexonSchemaMismatchException e)
-            {
-                return (e.Response, e);
-            }
+            var r = Bakery([Message.UserText("Which cake do you recommend today, and what does it cost?")]);
+            r.ResponseFormat = f;
+            return r;
         }
 
-        static string Charge(ChatResponse r) => r.Metered is { } m ? m.Credits.ToString("0.000000", System.Globalization.CultureInfo.InvariantCulture) : "(none)";
+        var (resp, mismatch) = await ChatOrMismatch(acct, Ask(ResponseFormat.JsonSchema("cake_pick", schemaA)), ct);
+        Assert.True(resp is not null, "no response");
+        if (mismatch is not null)
+        {
+            output.WriteLine($"the first answer does not match A, so there is nothing to prove: {mismatch.Message} (charge {Charge(resp)} credits)");
+            return;
+        }
+        output.WriteLine($"first answer, matches A: \"{resp.Response}\", charge {Charge(resp)} credits");
+
+        var formatB = ResponseFormat.JsonSchema("cake_pick", schemaB);
+        PlexonSchemaMismatchException againstB;
+        try
+        {
+            resp.CheckFormat(formatB);
+            throw new XunitException("CheckFormat against B threw nothing, want a PlexonSchemaMismatchException: the answer has no confidence");
+        }
+        catch (PlexonSchemaMismatchException e)
+        {
+            againstB = e;
+        }
+        foreach (var p in againstB.Problems)
+        {
+            output.WriteLine($"problem against B: {p}");
+        }
+
+        var repair = againstB.BuildRepairRequest(Ask(formatB));
+        output.WriteLine($"repair message: \"{repair.Messages![^1].Content.Text}\"");
+
+        var (again, mismatch2) = await ChatOrMismatch(acct, repair, ct);
+        Assert.True(again is not null, "no response to the repair request");
+        output.WriteLine($"second answer matches B: {mismatch2 is null}, \"{again.Response}\", charge {Charge(again)} credits");
+        foreach (var p in mismatch2?.Problems ?? [])
+        {
+            output.WriteLine($"problem after repair: {p}");
+        }
     }
+
+    /// <summary>
+    /// Sends a turn and answers its response, with the mismatch when the answer does not match its
+    /// format. Any other exception (transport, server) goes up and fails the test.
+    /// </summary>
+    private static async Task<(ChatResponse? Resp, PlexonSchemaMismatchException? Mismatch)> ChatOrMismatch(Account acct, ChatRequest req, CancellationToken ct)
+    {
+        try
+        {
+            return (await acct.ChatAsync(req, ct), null);
+        }
+        catch (PlexonSchemaMismatchException e)
+        {
+            return (e.Response, e);
+        }
+    }
+
+    private static string Charge(ChatResponse r) => r.Metered is { } m ? m.Credits.ToString("0.000000", System.Globalization.CultureInfo.InvariantCulture) : "(none)";
 
     [LiveFact("PLEXON_LIVE_STRUCTURED")]
     public async Task Live14_ToolChoiceNone()

@@ -478,7 +478,7 @@ public sealed class PlexonSchemaMismatchException : Exception
     /// <param name="response">The answer that did not match, or null for a tool call's arguments.</param>
     /// <param name="problems">The places that do not match: at least one.</param>
     /// <exception cref="ArgumentNullException"><paramref name="problems"/> is null.</exception>
-    /// <exception cref="ArgumentException"><paramref name="problems"/> is empty.</exception>
+    /// <exception cref="ArgumentException"><paramref name="problems"/> is empty or holds a null.</exception>
     public PlexonSchemaMismatchException(ChatResponse? response, IReadOnlyList<SchemaProblem> problems)
         : this(response, Copy(problems))
     {
@@ -498,7 +498,12 @@ public sealed class PlexonSchemaMismatchException : Exception
         {
             throw new ArgumentException("plexon: a schema mismatch needs at least one problem", nameof(problems));
         }
-        return [.. problems];
+        SchemaProblem[] copy = [.. problems];
+        if (Array.Exists(copy, p => p is null))
+        {
+            throw new ArgumentException("plexon: a schema mismatch cannot hold a null problem", nameof(problems));
+        }
+        return copy;
     }
 
     /// <summary>
@@ -539,10 +544,14 @@ public sealed class PlexonSchemaMismatchException : Exception
 
 /// <summary>
 /// A schema the library's check cannot read: it uses a JSON Schema keyword the check does not cover,
-/// a <c>$ref</c> that leaves the schema or loops, or a malformed value. Thrown by
-/// <see cref="ResponseFormat.JsonSchema"/> before any request is sent (pass <c>skipCheck: true</c> to
-/// send such a schema as written), by <see cref="ChatResponse.CheckFormat"/>, and by
-/// <see cref="ToolCall.CheckArguments"/>.
+/// a <c>$ref</c> that leaves the schema or loops, a malformed value, or it is nested deeper than 512
+/// levels of objects and arrays. Thrown by <see cref="ResponseFormat.JsonSchema"/> before any request
+/// is sent (the message starts <c>plexon: invalid response format:</c>; pass <c>skipCheck: true</c>
+/// to send such a schema as written), by <see cref="ChatResponse.CheckFormat"/> on a format made with
+/// <c>skipCheck: true</c> (the message starts <c>plexon: the schema cannot be checked:</c>), and by
+/// <see cref="ToolCall.CheckArguments"/>. A chain of <c>$ref</c> too long for the thread's stack is
+/// refused with <c>schema references are chained too deep to check</c>; the Go library, whose stack
+/// grows, checks it.
 /// </summary>
 public sealed class PlexonUnsupportedSchemaException : ArgumentException
 {
@@ -558,6 +567,13 @@ public sealed class PlexonUnsupportedSchemaException : ArgumentException
     /// <summary>The refusal of a response format's schema.</summary>
     internal static PlexonUnsupportedSchemaException ForFormat(string reason) =>
         new($"{ResponseFormat.InvalidSentence}: {reason}; set SkipCheck to send the schema as written", reason, "schema");
+
+    /// <summary>
+    /// The refusal of <see cref="ChatResponse.CheckFormat"/> on a format made with
+    /// <c>skipCheck: true</c>: the format is valid and was sent as written, only the check cannot read it.
+    /// </summary>
+    internal static PlexonUnsupportedSchemaException ForCheck(string reason) =>
+        new($"plexon: the schema cannot be checked: {reason}", reason, "schema");
 
     /// <summary>The refusal of a tool's input schema.</summary>
     internal static PlexonUnsupportedSchemaException ForTool(string toolName, string reason) =>

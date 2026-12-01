@@ -426,6 +426,24 @@ public class ChatSchemaTests
         Assert.Equal("<final>false</final>{\"status\":\"s\",\"eta_days\":1}", e.Response!.Response);
     }
 
+    // A turn answered as one body is whole before the first event: a loop left early does not
+    // change that, and CollectAsync reads and checks the whole answer.
+    [Fact]
+    public async Task ChatStream_WholeAnswerLeftEarlyIsChecked()
+    {
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Json(200, PlainAnswer("```json\n{\"status\":1}\n```")));
+        using var c = fs.NewClient(CompanyKey);
+        var s = await c.Account("a").ChatStreamAsync(OrderRequest(OrderFormat()));
+        await foreach (var _ in s)
+        {
+            break;
+        }
+        var e = await Assert.ThrowsAsync<PlexonSchemaMismatchException>(() => s.CollectAsync());
+        Assert.Equal("{\"status\":1}", e.Response!.Response);
+        Assert.True(e.Response.DocumentRead);
+    }
+
     // A loop left early closes the stream before its end: CollectAsync then answers the part that
     // arrived as GetResponse answers it, unread and unchecked. A stream read to its end is checked.
     [Fact]
@@ -490,16 +508,172 @@ public class ChatSchemaTests
     [Theory]
     [InlineData(200)]
     [InlineData(500)]
+    [InlineData(512)]
     public void Schema_DeeplyNestedCompiles(int depth)
     {
-        var text = string.Concat(Enumerable.Repeat("""{"items":""", depth)) + "true" + new string('}', depth);
-        JsonElement schema;
-        using (var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 512 }))
-        {
-            schema = doc.RootElement.Clone();
-        }
-        var f = ResponseFormat.JsonSchema("deep", schema);
+        var f = ResponseFormat.JsonSchema("deep", Nested(depth));
         new ChatResponse { Response = "[[[]]]" }.CheckFormat(f);
+    }
+
+    /// <summary>
+    /// A schema nested <paramref name="depth"/> levels, the outermost <c>{</c> being level 1: a
+    /// chain of <c>{"items": ...}</c> that ends in <c>{}</c>, parsed as deep as it goes.
+    /// </summary>
+    private static JsonElement Nested(int depth, string between = "")
+    {
+        var text = string.Concat(Enumerable.Repeat("{" + between + "\"items\":", depth - 1)) + "{}" + new string('}', depth - 1);
+        using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 1024, CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        return doc.RootElement.Clone();
+    }
+
+    private const string TooDeep = "schema is nested deeper than 512 levels";
+
+    // Go's TestSchemaNestingLimit: 512 levels compile and 513 are refused, through the factory and
+    // through CheckArguments, and the depth refusal comes before any keyword refusal.
+    [Fact]
+    public void Schema_NestingLimit()
+    {
+        var e = Assert.Throws<PlexonUnsupportedSchemaException>(() => ResponseFormat.JsonSchema("deep", Nested(513)));
+        Assert.Equal(TooDeep, e.Reason);
+        Assert.Equal($"plexon: invalid response format: {TooDeep}; set SkipCheck to send the schema as written (Parameter 'schema')", e.Message);
+
+        var u = Assert.Throws<PlexonUnsupportedSchemaException>(() => new ChatResponse { Response = "[]" }.CheckFormat(ResponseFormat.JsonSchema("deep", Nested(513), skipCheck: true)));
+        Assert.Equal($"plexon: the schema cannot be checked: {TooDeep} (Parameter 'schema')", u.Message);
+
+        var t = Assert.Throws<PlexonUnsupportedSchemaException>(() => CallWith("{}").CheckArguments(new Tool { Name = "get_weather", InputSchema = Nested(513) }));
+        Assert.Equal($"plexon: tool \"get_weather\": {TooDeep} (Parameter 'tool')", t.Message);
+        CallWith("[]").CheckArguments(new Tool { Name = "get_weather", InputSchema = Nested(512) });
+
+        // A refused keyword at the top does not hide the depth.
+        var text = """{"pattern":"x","items":""" + Nested(512).GetRawText() + "}";
+        using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 1024 });
+        Assert.Equal(TooDeep, Assert.Throws<PlexonUnsupportedSchemaException>(() => ResponseFormat.JsonSchema("deep", doc.RootElement)).Reason);
+    }
+
+    // A schema the caller parsed with comments and trailing commas still compiles, and brackets in
+    // a comment do not count toward the nesting limit.
+    [Fact]
+    public void Schema_CommentsDoNotCountTowardTheNesting()
+    {
+        var withComments = Nested(512, "/* [[{{ */ // {[\n");
+        Assert.Contains("/* [[{{ */", withComments.GetRawText(), StringComparison.Ordinal);
+        ResponseFormat.JsonSchema("deep", withComments);
+        using var doc = JsonDocument.Parse("""{"type":"object",/* } */"properties":{"a":{"type":"string",},},}""", new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        var lenient = doc.RootElement.Clone();
+        new ChatResponse { Response = """{"a":"x"}""" }.CheckFormat(ResponseFormat.JsonSchema("lenient", lenient));
+        Assert.Equal(TooDeep, Assert.Throws<PlexonUnsupportedSchemaException>(() => ResponseFormat.JsonSchema("deep", Nested(513, "/* ]] */"))).Reason);
+    }
+
+    // A // comment ends at a CR as well as at an LF, as the parser ends it. A shallow schema whose
+    // closing brackets follow a bare CR compiles; 513 levels with CR-ended comments are refused for
+    // their depth.
+    [Fact]
+    public void Schema_ALineCommentEndsAtACarriageReturn()
+    {
+        var text = "{\"enum\":[" + string.Concat(Enumerable.Repeat("[ // c\r ],\n", 599)) + "[]]}";
+        using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        var shallow = doc.RootElement.Clone();
+        Assert.Contains("// c\r", shallow.GetRawText(), StringComparison.Ordinal);
+        new ChatResponse { Response = "[]" }.CheckFormat(ResponseFormat.JsonSchema("shallow", shallow));
+        Assert.Equal(TooDeep, Assert.Throws<PlexonUnsupportedSchemaException>(() => ResponseFormat.JsonSchema("deep", Nested(513, "// [\r"))).Reason);
+    }
+
+    private const string ChainedTooDeep = "schema references are chained too deep to check";
+
+    // A thread whose stack a long chain of $ref outgrows, and one whose stack it fits in.
+    private const int SmallStack = 256 * 1024;
+    private const int BigStack = 256 * 1024 * 1024;
+
+    /// <summary>A schema whose <c>$defs</c> hold a chain of <paramref name="hops"/> <c>$ref</c> hops ending in <c>{"type":"string"}</c>.</summary>
+    private static JsonElement RefChain(int hops)
+    {
+        var sb = new StringBuilder("{\"$defs\":{");
+        for (var i = 0; i < hops - 1; i++)
+        {
+            sb.Append(System.Globalization.CultureInfo.InvariantCulture, $"\"d{i}\":{{\"$ref\":\"#/$defs/d{i + 1}\"}},");
+        }
+        sb.Append(System.Globalization.CultureInfo.InvariantCulture, $"\"d{hops - 1}\":{{\"type\":\"string\"}}}},\"$ref\":\"#/$defs/d0\"}}");
+        return Json(sb.ToString());
+    }
+
+    /// <summary>Runs <paramref name="f"/> on a thread of its own with a stack of <paramref name="stackSize"/> bytes.</summary>
+    private static T OnThread<T>(int stackSize, Func<T> f)
+    {
+        T? result = default;
+        Exception? error = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                result = f();
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+        }, stackSize);
+        t.Start();
+        t.Join();
+        if (error is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+        }
+        return result!;
+    }
+
+    // A chain of $ref longer than the stack can walk is refused at compile, on every path, and the
+    // process lives. Go's stack grows, so Go checks the same chain; this refusal is C#'s alone.
+    [Fact]
+    public void Schema_ARefChainTooLongToCompileIsRefused()
+    {
+        var chain = RefChain(20_000);
+        var e = OnThread(SmallStack, () => Assert.Throws<PlexonUnsupportedSchemaException>(() => ResponseFormat.JsonSchema("chain", chain)));
+        Assert.Equal(ChainedTooDeep, e.Reason);
+        Assert.Equal($"plexon: invalid response format: {ChainedTooDeep}; set SkipCheck to send the schema as written (Parameter 'schema')", e.Message);
+
+        var f = ResponseFormat.JsonSchema("chain", chain, skipCheck: true);
+        var u = OnThread(SmallStack, () => Assert.Throws<PlexonUnsupportedSchemaException>(() => new ChatResponse { Response = "\"s\"" }.CheckFormat(f)));
+        Assert.Equal($"plexon: the schema cannot be checked: {ChainedTooDeep} (Parameter 'schema')", u.Message);
+
+        var t = OnThread(SmallStack, () => Assert.Throws<PlexonUnsupportedSchemaException>(() => CallWith("{}").CheckArguments(new Tool { Name = "t", InputSchema = chain })));
+        Assert.Equal($"plexon: tool \"t\": {ChainedTooDeep} (Parameter 'tool')", t.Message);
+    }
+
+    // A chain that compiled where the stack was big but is checked where it is not answers one
+    // problem at the root, and nothing beside it.
+    [Fact]
+    public void Schema_ARefChainTooLongToCheckAnswersOneProblem()
+    {
+        var chain = RefChain(20_000);
+        var f = OnThread(BigStack, () => ResponseFormat.JsonSchema("chain", chain));
+        var e = OnThread(SmallStack, () => Assert.Throws<PlexonSchemaMismatchException>(() => new ChatResponse { Response = "1" }.CheckFormat(f)));
+        var p = Assert.Single(e.Problems);
+        Assert.Equal(("", "", ChainedTooDeep), (p.Path, p.Keyword, p.Message));
+        // The same format checks a document where the stack is big.
+        var big = OnThread(BigStack, () => Assert.Throws<PlexonSchemaMismatchException>(() => new ChatResponse { Response = "1" }.CheckFormat(f)));
+        Assert.Equal(("", "type"), (Assert.Single(big.Problems).Path, big.Problems[0].Keyword));
+    }
+
+    // ChatAsync and CollectAsync throw the mismatch that holds the answer when the check runs out
+    // of stack: the call was charged, so the answer is never lost.
+    [Fact]
+    public async Task Schema_ARefChainTooLongToCheckKeepsTheAnswer()
+    {
+        var chain = RefChain(100_000);
+        var f = OnThread(BigStack, () => ResponseFormat.JsonSchema("chain", chain));
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Json(200, PlainAnswer("\"s\"")), FakeServer.Stream(StreamedAnswer("\"s\"")));
+        using var c = fs.NewClient(CompanyKey);
+        var acct = c.Account("a");
+
+        var e = await Assert.ThrowsAsync<PlexonSchemaMismatchException>(() => acct.ChatAsync(OrderRequest(f)));
+        Assert.Equal("\"s\"", e.Response!.Response);
+        Assert.Equal(ChainedTooDeep, Assert.Single(e.Problems).Message);
+
+        var s = await acct.ChatStreamAsync(OrderRequest(f));
+        var es = await Assert.ThrowsAsync<PlexonSchemaMismatchException>(() => s.CollectAsync());
+        Assert.Equal("\"s\"", es.Response!.Response);
+        Assert.Equal(ChainedTooDeep, Assert.Single(es.Problems).Message);
     }
 
     // A skipCheck format compiles at its first check and keeps the result.
@@ -546,6 +720,29 @@ public class ChatSchemaTests
         Assert.Throws<ArgumentException>(() => new PlexonSchemaMismatchException(null, []));
     }
 
+    // A list that holds a null is refused: the message would print it as nothing, and Problems
+    // would hold a null under a type that says it never does.
+    [Fact]
+    public void SchemaMismatch_RefusesANullProblem()
+    {
+        var problems = new List<SchemaProblem> { new() { Path = "/ok", Message = "expected boolean, got string" }, null! };
+        var e = Assert.Throws<ArgumentException>(() => new PlexonSchemaMismatchException(null, problems));
+        Assert.Equal("problems", e.ParamName);
+        Assert.IsNotType<ArgumentNullException>(e);
+    }
+
+    // A mismatch built with no response repairs with one added message: the user message that
+    // names the problems, and no assistant message.
+    [Fact]
+    public void SchemaMismatch_RepairWithNoResponse()
+    {
+        var e = new PlexonSchemaMismatchException(null, [new SchemaProblem { Path = "/ok", Message = "expected boolean, got string" }]);
+        var repair = e.BuildRepairRequest(new ChatRequest { Messages = [Message.UserText("x")] });
+        Assert.Equal(
+            [Message.UserText("x"), Message.UserText("Your previous answer did not match the required JSON schema. Problems: /ok: expected boolean, got string. Answer again with the JSON document only: no Markdown code fence and no other text.")],
+            repair.Messages!);
+    }
+
     [Fact]
     public Task Chat_ReportsAtMostTenProblems()
     {
@@ -573,13 +770,14 @@ public class ChatSchemaTests
         Assert.Equal(Fenced, resp.Response);
         Assert.Equal("""{"status":1}""", resp.GetDocument().GetRawText());
 
-        // A schema the check cannot read, made with skipCheck, is refused each time it is checked.
+        // A schema the check cannot read, made with skipCheck, is refused each time it is checked,
+        // without the "set SkipCheck" hint: SkipCheck is already set.
         var unread = ResponseFormat.JsonSchema("p", PatternSchema, skipCheck: true);
         for (var i = 0; i < 2; i++)
         {
             var u = Assert.Throws<PlexonUnsupportedSchemaException>(() => resp.CheckFormat(unread));
             Assert.Equal(RefusedReason, u.Reason);
-            Assert.StartsWith($"plexon: invalid response format: {RefusedReason}; set SkipCheck to send the schema as written", u.Message, StringComparison.Ordinal);
+            Assert.Equal($"plexon: the schema cannot be checked: {RefusedReason} (Parameter 'schema')", u.Message);
         }
 
         new ChatResponse { Response = """{"status":"x","eta_days":0}""" }.CheckFormat(OrderFormat());

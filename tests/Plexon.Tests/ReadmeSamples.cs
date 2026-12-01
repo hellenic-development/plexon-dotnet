@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Plexon.Tests;
 
@@ -284,6 +286,17 @@ internal static class ReadmeSamples
         }
     }
 
+    // A named registration for Plexon with no resilience handler. ClientTests.ReadmeHttpClientSampleRuns
+    // runs this one.
+    internal static void NamedHttpClient(SampleBuilder builder)
+    {
+        builder.Services.AddHttpClient("plexon"); // no AddStandardResilienceHandler here
+
+        builder.Services.AddSingleton(sp => new PlexonClient(
+            builder.Configuration["Plexon:CompanyKey"]!,
+            new PlexonClientOptions { HttpClient = sp.GetRequiredService<IHttpClientFactory>().CreateClient("plexon") }));
+    }
+
     // Money.
     private static async Task Money(PlexonClient client, CancellationToken ct)
     {
@@ -356,6 +369,17 @@ internal static class ReadmeSamples
             Console.WriteLine($"The file could not be read: {e.Message}"); // nothing was charged
         }
     }
+}
+
+/// <summary>
+/// The <c>builder</c> of the registration sample: the two members of an ASP.NET Core or a generic
+/// host builder it uses, without a host.
+/// </summary>
+internal sealed class SampleBuilder(IConfiguration configuration)
+{
+    public IServiceCollection Services { get; } = new ServiceCollection();
+
+    public IConfiguration Configuration { get; } = configuration;
 }
 
 // Answering in a JSON schema: the types of the decode sample (outside the class ReadmeSamples).

@@ -134,7 +134,10 @@ public sealed record AccountsQuery
 /// <typeparam name="T">The kind of row.</typeparam>
 public sealed record CountedPage<T>
 {
-    /// <summary>The page's rows.</summary>
+    /// <summary>
+    /// The page's rows. A row the library could not read is dropped, so when you page by hand,
+    /// move the offset by the page size you asked for, or use the walk.
+    /// </summary>
     public IReadOnlyList<T> Items { get; init => field = PlexonClient.ReadOnly(value); } = [];
 
     /// <summary>How many rows match in all.</summary>

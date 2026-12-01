@@ -239,7 +239,9 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     /// <see cref="ResponseFormat.SkipCheck"/> is set, checks it, as <see cref="Account.ChatAsync"/>
     /// does. After a stream that failed, the failure is thrown and nothing is checked. After a stream
     /// that was closed before the whole answer arrived (a loop left early, or the stream disposed), it answers what
-    /// <see cref="GetResponse"/> answers, neither read nor checked.
+    /// <see cref="GetResponse"/> answers, neither read nor checked. A turn the server answered as
+    /// one body is whole before the first event, so it is read and checked even after a loop left
+    /// early.
     /// </para>
     /// </summary>
     /// <param name="cancellationToken">Cancels the reads; the stream is then gone.</param>

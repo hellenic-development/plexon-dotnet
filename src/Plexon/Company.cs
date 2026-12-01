@@ -558,7 +558,9 @@ public sealed partial class PlexonClient
                 before = e.Id;
             }
             // The count as sent: a null row was dropped from the list, and it still filled its place.
-            if (page.WireCount < LedgerWalkPage)
+            // A page that kept no row leaves the cursor where it was, so asking again would answer
+            // the same page for ever: the walk ends there.
+            if (page.WireCount < LedgerWalkPage || page.Entries.Count == 0)
             {
                 yield break;
             }

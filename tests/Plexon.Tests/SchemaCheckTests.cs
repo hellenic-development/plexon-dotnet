@@ -18,9 +18,9 @@ public class SchemaCheckTests
     private static readonly Dictionary<string, int> ExpectedFiles = new()
     {
         ["document.json"] = 42,
-        ["drift.json"] = 32,
+        ["drift.json"] = 33,
         ["keywords.json"] = 89,
-        ["refs.json"] = 24,
+        ["refs.json"] = 30,
         ["suite_additionalProperties.json"] = 7,
         ["suite_anyOf.json"] = 18,
         ["suite_const.json"] = 54,
@@ -43,6 +43,12 @@ public class SchemaCheckTests
     // U+00A0, a no-break space: white space to Unicode, not to JSON.
     private const string Nbsp = "\xA0";
 
+    /// <summary>
+    /// How deep the vector files nest. The deepest schema is nested 513 levels and sits inside a
+    /// vector inside the file's list (testdata/schemacheck/README.md asks for at least 515).
+    /// </summary>
+    private static readonly JsonDocumentOptions FileOptions = new() { MaxDepth = 1024 };
+
     /// <summary>Reads a vector file once and keeps its root.</summary>
     private static JsonElement ReadFile(string path)
     {
@@ -50,7 +56,7 @@ public class SchemaCheckTests
         {
             if (!Files.TryGetValue(path, out var root))
             {
-                using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+                using var doc = JsonDocument.Parse(File.ReadAllBytes(path), FileOptions);
                 root = doc.RootElement.Clone();
                 Files[path] = root;
             }
@@ -135,7 +141,7 @@ public class SchemaCheckTests
         Assert.True(errors.Count == 0, string.Join("\n", errors));
     }
 
-    // Go's TestSchemaVectorFiles, and the folder holds exactly the expected files and 530 vectors.
+    // Go's TestSchemaVectorFiles, and the folder holds exactly the expected files and 537 vectors.
     [Fact]
     public void SchemaVectorFiles()
     {
@@ -183,7 +189,7 @@ public class SchemaCheckTests
         }
         Assert.True(errors.Count == 0, string.Join("\n", errors));
         Assert.Equal(ExpectedFiles.Keys.Order(StringComparer.Ordinal), names.Order(StringComparer.Ordinal));
-        Assert.Equal(530, total);
+        Assert.Equal(537, total);
     }
 
     public static TheoryData<string> RefusedCases() => Names(Path.Combine(TextsDir, "refused.json"));
@@ -213,9 +219,43 @@ public class SchemaCheckTests
     [Fact]
     public void SchemaTextFilesHoldVectors()
     {
-        Assert.Equal(91, ReadFile(Path.Combine(TextsDir, "refused.json")).GetArrayLength());
+        Assert.Equal(98, ReadFile(Path.Combine(TextsDir, "refused.json")).GetArrayLength());
         Assert.Equal(29, ReadFile(Path.Combine(TextsDir, "problems.json")).GetArrayLength());
         Assert.Equal(5, ReadFile(Path.Combine(TextsDir, "repair.json")).GetArrayLength());
+        Assert.Equal(6, ReadFile(Path.Combine(TextsDir, "checkformat.json")).GetArrayLength());
+        var files = Directory.GetFiles(TextsDir, "*.json").Select(Path.GetFileName).Order(StringComparer.Ordinal);
+        Assert.Equal(["checkformat.json", "problems.json", "refused.json", "repair.json"], files);
+    }
+
+    public static TheoryData<string> CheckFormatCases() => Names(Path.Combine(TextsDir, "checkformat.json"));
+
+    // Go's TestCheckFormatRefusalTexts. With skip_check the format is made and CheckFormat refuses
+    // the schema; without it, C# refuses when the format is made, so the factory's text is compared.
+    // Both are compared up to the " (Parameter '...')" ArgumentException adds.
+    [Theory]
+    [MemberData(nameof(CheckFormatCases))]
+    public void CheckFormatRefusalTexts(string name)
+    {
+        var v = Vector(Path.Combine(TextsDir, "checkformat.json"), name);
+        var schema = v.GetProperty("schema");
+        var skipCheck = v.GetProperty("skip_check").GetBoolean();
+        var want = Str(v, "message");
+        PlexonUnsupportedSchemaException e;
+        if (skipCheck)
+        {
+            var f = ResponseFormat.JsonSchema("answer", schema, skipCheck: true);
+            var resp = new ChatResponse { Response = """{"a":"b"}""" };
+            // CheckFormat twice on the same format: a failed compile is never kept, so the second
+            // call compiles again and gives the same refusal.
+            Assert.Throws<PlexonUnsupportedSchemaException>(() => resp.CheckFormat(f));
+            e = Assert.Throws<PlexonUnsupportedSchemaException>(() => resp.CheckFormat(f));
+        }
+        else
+        {
+            e = Assert.Throws<PlexonUnsupportedSchemaException>(() => ResponseFormat.JsonSchema("answer", schema));
+        }
+        Assert.Equal(want + " (Parameter 'schema')", e.Message);
+        Assert.StartsWith(e.Reason, want[(want.IndexOf(": schema", StringComparison.Ordinal) + 2)..], StringComparison.Ordinal);
     }
 
     // Go's TestSchemaProblemTexts.

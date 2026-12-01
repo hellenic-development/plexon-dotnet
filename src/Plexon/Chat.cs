@@ -355,7 +355,7 @@ public sealed class ResponseFormat
     /// </param>
     /// <exception cref="PlexonUnsupportedSchemaException">
     /// The schema uses a keyword the check cannot read, a <c>$ref</c> that leaves the schema or loops,
-    /// or a malformed value, and <paramref name="skipCheck"/> is false.
+    /// or a malformed value, or it is nested deeper than 512 levels, and <paramref name="skipCheck"/> is false.
     /// </exception>
     /// <exception cref="ArgumentException">The name is not 1 to 64 ASCII letters, digits, <c>_</c> or <c>-</c>, or the schema is not a JSON object.</exception>
     public static ResponseFormat JsonSchema(string name, JsonElement schema, bool strict = true, bool skipCheck = false)
@@ -379,14 +379,24 @@ public sealed class ResponseFormat
     /// The compiled schema: the one the factory made, or, with <see cref="SkipCheck"/>, one compiled
     /// now and kept. Safe for concurrent calls.
     /// </summary>
-    /// <exception cref="PlexonUnsupportedSchemaException">The check cannot read the schema.</exception>
+    /// <exception cref="PlexonUnsupportedSchemaException">
+    /// The check cannot read the schema. The text has no "set SkipCheck" hint: only a format made
+    /// with <see cref="SkipCheck"/> gets here without a compiled schema.
+    /// </exception>
     internal CompiledSchema Compiled()
     {
         if (Volatile.Read(ref _compiled) is { } c)
         {
             return c;
         }
-        c = Compile(Schema);
+        try
+        {
+            c = CompiledSchema.Compile(Schema);
+        }
+        catch (SchemaRefusedException e)
+        {
+            throw PlexonUnsupportedSchemaException.ForCheck(e.Message);
+        }
         return Interlocked.CompareExchange(ref _compiled, c, null) ?? c;
     }
 
@@ -719,7 +729,11 @@ public sealed record ChatResponse
     /// </summary>
     /// <param name="format">The format the answer should follow, or null.</param>
     /// <exception cref="PlexonSchemaMismatchException">The document does not match; its <see cref="PlexonSchemaMismatchException.Response"/> is this response.</exception>
-    /// <exception cref="PlexonUnsupportedSchemaException">The check cannot read the schema of a format made with <c>skipCheck: true</c>.</exception>
+    /// <exception cref="PlexonUnsupportedSchemaException">
+    /// The check cannot read the schema of a format made with <c>skipCheck: true</c>. The message
+    /// starts <c>plexon: the schema cannot be checked:</c> and <see cref="PlexonUnsupportedSchemaException.Reason"/>
+    /// says what the check could not read. It is thrown every time, since a failed compile is not kept.
+    /// </exception>
     public void CheckFormat(ResponseFormat? format)
     {
         if (format is null || ToolCallOnly)

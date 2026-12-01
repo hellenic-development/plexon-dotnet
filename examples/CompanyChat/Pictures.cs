@@ -28,7 +28,16 @@ internal static partial class Pictures
     /// name is resolved, and a redirect goes through the same check. A redirect to plain http is not
     /// followed, and neither is a fourth one.
     /// </summary>
-    private static readonly HttpClient Client = new(new SocketsHttpHandler
+    private static readonly HttpClient Client = new(NewHandler())
+    {
+        Timeout = Timeout.InfiniteTimeSpan,
+    };
+
+    /// <summary>
+    /// The handler of <see cref="Client"/>. A test takes one and points its connection at a local
+    /// server, to count the redirects it follows.
+    /// </summary>
+    internal static SocketsHttpHandler NewHandler() => new()
     {
         ConnectCallback = ConnectPublicAsync,
         ConnectTimeout = TimeSpan.FromSeconds(5),
@@ -36,9 +45,6 @@ internal static partial class Pictures
         MaxAutomaticRedirections = 3,
         UseCookies = false,
         UseProxy = false,
-    })
-    {
-        Timeout = Timeout.InfiniteTimeSpan,
     };
 
     /// <summary>Finds links to pictures in a message's words.</summary>
