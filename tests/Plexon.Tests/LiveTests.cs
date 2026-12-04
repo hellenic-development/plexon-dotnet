@@ -55,6 +55,12 @@ public sealed class ByNameOrderer : ITestCaseOrderer
 ///                           schema B, which adds a required member, and the repair request is
 ///                           sent (two charged calls; a second answer that misses B is reported,
 ///                           not failed)
+/// PLEXON_LIVE_KNOWLEDGE=1   also makes one knowledge store of its own, uploads to it (free),
+///                           makes three served calls of the two knowledge tools (0.3 credits)
+///                           and deletes the store; it never touches a store it did not make
+/// PLEXON_LIVE_HANDLE        the account the knowledge tool calls are made for,
+///                           plexon-dotnet-live when unset (one fixed handle, so only the first
+///                           run makes an account)
 /// </code>
 /// A test that moves money or makes media is skipped by its attribute unless its own switch is
 /// set, and checks the switch again as its first line. The key is read from the environment and
@@ -1102,6 +1108,532 @@ public class LiveTests(ITestOutputHelper output)
         if (resp.Response.Trim() == "")
         {
             Errorf("no text in the answer");
+        }
+        NoErrors();
+    }
+
+    /// <summary>An invented kayak club's handbook, the knowledge test's markdown file.</summary>
+    private const string KayakMarkdown = """
+        # Harbour Kayak Club handbook
+
+        ## Prices
+
+        A single kayak rents for 18 euros an hour, or 60 euros for the whole day.
+        A double kayak rents for 28 euros an hour. Members pay half price on weekdays.
+
+        ## Safety rules
+
+        Every paddler wears a buoyancy aid on the water, whatever the weather.
+        Nobody paddles alone after sunset, and every boat carries a whistle.
+
+        ## Opening hours
+
+        The boathouse opens at 8:00 and closes at 19:00, from April to October.
+
+        """;
+
+    /// <summary>The same club's safety rules in Greek, which the test sends encoded as windows-1253.</summary>
+    private const string KayakGreek = "Κανόνες ασφαλείας του ομίλου.\n\n" +
+        "Το σωσίβιο είναι υποχρεωτικό για κάθε κωπηλάτη στο νερό.\n" +
+        "Κανείς δεν κάνει κουπί μόνος του μετά τη δύση του ηλίου.\n";
+
+    /// <summary>
+    /// Encodes <paramref name="s"/> as windows-1253. It knows ASCII and the Greek block U+0391 to
+    /// U+03CE, which windows-1253 holds in order from 0xC1, and throws on any other character.
+    /// </summary>
+    private static byte[] Windows1253(string s)
+    {
+        var output = new List<byte>(s.Length);
+        foreach (var ch in s)
+        {
+            output.Add(ch switch
+            {
+                < (char)0x80 => (byte)ch,
+                >= (char)0x0391 and <= (char)0x03CE and not (char)0x03A2 => (byte)(ch - 0x0391 + 0xC1),
+                _ => throw new InvalidOperationException($"the test's windows-1253 table has no byte for '{ch}'"),
+            });
+        }
+        return [.. output];
+    }
+
+    /// <summary>
+    /// A PDF of one page with an empty content stream, which is what a page made of an image looks
+    /// like to a text reader: the bytes the server's own test builder writes for one empty page.
+    /// </summary>
+    private static byte[] EmptyPagePdf()
+    {
+        var buf = new StringBuilder();
+        var offsets = new List<int>();
+        void Obj(string body)
+        {
+            offsets.Add(buf.Length);
+            buf.Append(System.Globalization.CultureInfo.InvariantCulture, $"{offsets.Count} 0 obj\n{body}\nendobj\n");
+        }
+        buf.Append("%PDF-1.4\n");
+        Obj("<< /Type /Catalog /Pages 2 0 R >>");
+        Obj("<< /Type /Pages /Kids [4 0 R] /Count 1 >>");
+        Obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        Obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>");
+        Obj("<< /Length 0 >>\nstream\n\nendstream");
+        var xref = buf.Length;
+        buf.Append(System.Globalization.CultureInfo.InvariantCulture, $"xref\n0 {offsets.Count + 1}\n0000000000 65535 f \n");
+        foreach (var off in offsets)
+        {
+            buf.Append(System.Globalization.CultureInfo.InvariantCulture, $"{off:D10} 00000 n \n");
+        }
+        buf.Append(System.Globalization.CultureInfo.InvariantCulture, $"trailer\n<< /Size {offsets.Count + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        return Encoding.ASCII.GetBytes(buf.ToString());
+    }
+
+    /// <summary>Reads the store and answers its document named <paramref name="name"/>, or null.</summary>
+    private static async Task<KnowledgeDocument?> StoreDocumentAsync(PlexonClient c, string storeId, string name, CancellationToken ct)
+    {
+        var detail = await c.GetKnowledgeStoreAsync(storeId, ct);
+        return detail.Documents.FirstOrDefault(d => d.Name == name);
+    }
+
+    /// <summary>Go's liveLoopback: whether a base URL is on this machine, one server instance whose catalog is never stale.</summary>
+    private static bool IsLoopback(string? baseUrl)
+    {
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var u))
+        {
+            return false;
+        }
+        return u.Host == "localhost" || (System.Net.IPAddress.TryParse(u.Host.Trim('[', ']'), out var ip) && System.Net.IPAddress.IsLoopback(ip));
+    }
+
+    /// <summary>
+    /// Go's liveUpload: uploads <paramref name="data"/> under <paramref name="upload"/>, trying
+    /// again, a few times and a few seconds apart, while the server answers knowledge_busy. Each
+    /// try gets a fresh stream.
+    /// </summary>
+    private async Task<KnowledgeDocument> UploadAsync(PlexonClient c, string storeId, KnowledgeUpload upload, byte[] data, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await c.UploadKnowledgeDocumentAsync(storeId, upload with { File = new MemoryStream(data) }, ct);
+            }
+            catch (PlexonException e) when (e.Key == ErrorKey.KnowledgeBusy && attempt < 4)
+            {
+                output.WriteLine($"upload of {upload.FileName} try {attempt}: the server is busy, trying again in 5 seconds");
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Go's <c>t.Run</c>: runs one step and answers whether it finished. A step that throws (an
+    /// <c>Assert</c>, Go's <c>t.Fatal</c>) is noted as a failure and the test goes on to the next.
+    /// </summary>
+    private async Task<bool> StepAsync(string name, Func<Task> step)
+    {
+        try
+        {
+            await step();
+            return true;
+        }
+        catch (Exception e)
+        {
+            Errorf($"{name}: {e.GetType().Name}: {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Go's TestLive17Knowledge, with three served tool calls where Go makes six. It makes one
+    /// knowledge store, fills it, calls the two knowledge tools on it and deletes it. Every write
+    /// goes to that store alone: the test never changes or deletes a store it did not make.
+    /// Managing the store is free; the tools step makes three served calls, 0.3 credits, charged to
+    /// the account <c>PLEXON_LIVE_HANDLE</c> names (<c>plexon-dotnet-live</c> when unset: one fixed
+    /// handle, so only the first run makes an account).
+    /// </summary>
+    [LiveFact("PLEXON_LIVE_KNOWLEDGE")]
+    public async Task Live17_Knowledge()
+    {
+        Require("PLEXON_LIVE_KNOWLEDGE");
+        using var c = Client();
+        var handle = Environment.GetEnvironmentVariable("PLEXON_LIVE_HANDLE") is { Length: > 0 } h ? h : "plexon-dotnet-live";
+        var acct = c.Account(handle, new AccountOptions { Customer = "live+test" });
+
+        // now, the framework and the random part make every name of this run its own: a plain
+        // dotnet test runs this test once per target framework, both runs in the same second.
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var run = $"{now}-n{Environment.Version.Major}-{Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
+        var name = $"plexon-dotnet live test {run}";
+        var alias = $"plexon-dotnet-live-{run}-a";
+        const string mdName = "kayak-club.md", greekName = "greek.txt", scanName = "scan.pdf";
+
+        // lastWrite is when the test last changed a store or a document. Another server instance
+        // may serve a catalog loaded up to a minute before it.
+        var lastWrite = DateTimeOffset.UtcNow;
+        void Wrote() => lastWrite = DateTimeOffset.UtcNow;
+        // Writing awaits a write and keeps its time, also when it failed: it may have committed.
+        async Task<T> Writing<T>(Task<T> write)
+        {
+            try
+            {
+                return await write;
+            }
+            finally
+            {
+                Wrote();
+            }
+        }
+
+        // made holds every store this test made. The finally deletes each store by its id and every
+        // store whose name begins with this run's name (a create that committed but answered an
+        // error left one only the name finds), also after a failure, then checks the list no longer
+        // holds any.
+        var made = new List<string>();
+        bool Ours(KnowledgeStore s) => made.Contains(s.Id) || s.Name.StartsWith(name, StringComparison.Ordinal);
+        KnowledgeStore store = null!;
+        try
+        {
+            store = await Writing(c.CreateKnowledgeStoreAsync(name, new KnowledgeStoreChange()
+                .Description("An invented kayak club's prices and safety rules, made by the plexon-dotnet live test and deleted at its end.")
+                .Aliases(alias), Within(TimeSpan.FromMinutes(1))));
+            made.Add(store.Id);
+            output.WriteLine($"made store {store.Id}, slug {store.Slug}");
+
+            await StepAsync("stores", async () =>
+            {
+                var ct = Within(TimeSpan.FromMinutes(2));
+                if (store.Name != name || store.Description == "" || !store.Aliases.SequenceEqual([alias]) || store.SourceKind != KnowledgeSourceKind.Upload || store.Documents != 0)
+                {
+                    Errorf($"created {store}");
+                }
+                var list = await c.GetKnowledgeStoresAsync(ct);
+                output.WriteLine($"the company has {list.Stores.Count} stores, {list.UsedBytes} of {list.CapBytes} bytes used");
+                if (!list.Stores.Any(s => s.Id == store.Id))
+                {
+                    Errorf($"the list does not hold store {store.Id}");
+                }
+                if (list.CapBytes <= 0)
+                {
+                    Errorf($"cap_bytes = {list.CapBytes}");
+                }
+                var detail = await c.GetKnowledgeStoreAsync(store.Id, ct);
+                if (detail.Store.Id != store.Id || detail.Documents.Count != 0)
+                {
+                    Errorf($"a new store's detail: {detail.Store}, {detail.Documents.Count} documents");
+                }
+
+                var again = name + " again";
+                try
+                {
+                    var dup = await Writing(c.CreateKnowledgeStoreAsync(again, new KnowledgeStoreChange().Slug(store.Slug), ct));
+                    made.Add(dup.Id);
+                    Errorf($"a create with a slug in use made store {dup.Id}, want knowledge_slug_taken");
+                }
+                catch (PlexonException e) when (e.Key == ErrorKey.KnowledgeSlugTaken)
+                {
+                }
+                foreach (var s in (await c.GetKnowledgeStoresAsync(ct)).Stores.Where(s => s.Name == again))
+                {
+                    Errorf($"the refused create made store {s.Id}");
+                    if (!made.Contains(s.Id))
+                    {
+                        made.Add(s.Id);
+                    }
+                }
+
+                var renamed = name + " renamed";
+                var got = await Writing(c.RenameKnowledgeStoreAsync(store.Id, renamed, ct));
+                if (got.Name != renamed || got.Slug != store.Slug)
+                {
+                    Errorf($"renamed {got}");
+                }
+
+                var slug = $"plexon-dotnet-live-{run}";
+                string[] aliases = [$"plexon-dotnet-live-{run}-b", $"plexon-dotnet-live-{run}-c"];
+                await Writing(c.UpdateKnowledgeStoreAsync(store.Id, new KnowledgeStoreChange().Slug(slug).Aliases(aliases), ct));
+                detail = await c.GetKnowledgeStoreAsync(store.Id, ct);
+                if (detail.Store.Slug != slug || detail.Store.Name != renamed || !detail.Store.Aliases.SequenceEqual(aliases))
+                {
+                    Errorf($"after the update: {detail.Store}");
+                }
+                var cleared = await Writing(c.UpdateKnowledgeStoreAsync(store.Id, new KnowledgeStoreChange().NoAliases(), ct));
+                if (cleared.Aliases.Count != 0 || cleared.Slug != slug)
+                {
+                    Errorf($"after removing the aliases: {cleared}");
+                }
+            });
+
+            var uploaded = await StepAsync("uploads", async () =>
+            {
+                var ct = Within(TimeSpan.FromMinutes(5));
+                var md = new KnowledgeUpload { FileName = mdName, Path = "live" };
+                var doc = await Writing(UploadAsync(c, store.Id, md, Encoding.UTF8.GetBytes(KayakMarkdown), ct));
+                output.WriteLine($"markdown: {doc.Id} {doc.Status}, {doc.Passages} passages, {doc.MediaType}");
+                if (doc.Status != KnowledgeDocumentStatus.Ready || doc.Passages == 0 || doc.MediaType != "text/markdown" || doc.Path != "live" || doc.Name != mdName || doc.Unchanged)
+                {
+                    Errorf($"the markdown upload answered {doc}");
+                }
+                var same = await Writing(UploadAsync(c, store.Id, md, Encoding.UTF8.GetBytes(KayakMarkdown), ct));
+                if (!same.Unchanged || same.Id != doc.Id)
+                {
+                    Errorf($"the same bytes again answered {same}, want unchanged with id {doc.Id}");
+                }
+
+                var greek = Windows1253(KayakGreek);
+                Assert.Throws<DecoderFallbackException>(() => new UTF8Encoding(false, true).GetString(greek)); // else the refusal cannot be tested
+                var notUtf8 = await Assert.ThrowsAsync<PlexonKnowledgeNotUtf8Exception>(() =>
+                    Writing(UploadAsync(c, store.Id, new KnowledgeUpload { FileName = greekName }, greek, ct)));
+                Assert.True(notUtf8.DocumentId != "" && notUtf8.Key == ErrorKey.KnowledgeFileNotUtf8, $"windows-1253 with no encoding: {notUtf8.Summary}");
+                var failed = await StoreDocumentAsync(c, store.Id, greekName, ct);
+                if (failed is not { Status: KnowledgeDocumentStatus.Failed, ErrorCode: ErrorKey.KnowledgeFileNotUtf8 } || failed.Id != notUtf8.DocumentId)
+                {
+                    Errorf($"the refused Greek file in the store: {failed}, want failed {notUtf8.DocumentId}");
+                }
+                var gr = await Writing(UploadAsync(c, store.Id, new KnowledgeUpload { FileName = greekName, Encoding = "windows-1253" }, greek, ct));
+                output.WriteLine($"Greek with its encoding: {gr.Id} {gr.Status}, {gr.Passages} passages, {gr.MediaType}");
+                if (gr.Status != KnowledgeDocumentStatus.Ready || gr.Passages == 0)
+                {
+                    Errorf($"the Greek file with its encoding answered {gr}");
+                }
+                if (await StoreDocumentAsync(c, store.Id, greekName, ct) is not { } replaced || replaced.Status == KnowledgeDocumentStatus.Failed)
+                {
+                    Errorf("after the second upload the store holds no ready Greek file");
+                }
+
+                var scanned = await Assert.ThrowsAsync<PlexonKnowledgeScannedException>(() =>
+                    Writing(UploadAsync(c, store.Id, new KnowledgeUpload { FileName = scanName }, EmptyPagePdf(), ct)));
+                Assert.True(scanned.DocumentId != "" && scanned.Key == ErrorKey.KnowledgeFileScanned, $"a PDF with no text: {scanned.Summary}");
+                if (await StoreDocumentAsync(c, store.Id, scanName, ct) is not { Status: KnowledgeDocumentStatus.Failed, ErrorCode: ErrorKey.KnowledgeFileScanned })
+                {
+                    Errorf("the refused PDF is not in the store as a failed document");
+                }
+                try
+                {
+                    await c.DeleteKnowledgeDocumentAsync(store.Id, scanned.DocumentId, ct);
+                }
+                finally
+                {
+                    Wrote();
+                }
+                if (await StoreDocumentAsync(c, store.Id, scanName, ct) is { } left)
+                {
+                    Errorf($"the deleted PDF is still in the store: {left}");
+                }
+
+                var zip = await Assert.ThrowsAsync<PlexonException>(() =>
+                    Writing(UploadAsync(c, store.Id, new KnowledgeUpload { FileName = "notes.zip" }, Encoding.ASCII.GetBytes("PK\x03\x04 not an archive"), ct)));
+                if (zip.Key != ErrorKey.KnowledgeFormatUnsupported)
+                {
+                    Errorf($"a zip: {zip.Summary}, want knowledge_format_unsupported");
+                }
+            });
+
+            await StepAsync("not found", async () =>
+            {
+                var ct = Within(TimeSpan.FromMinutes(2));
+                var ghost = Guid.NewGuid().ToString();
+                async Task Expect(string what, string key, Func<Task> call)
+                {
+                    try
+                    {
+                        await call();
+                        Errorf($"{what}: no error, want {key}");
+                    }
+                    catch (PlexonException e) when (e.Key == key)
+                    {
+                    }
+                    catch (PlexonException e)
+                    {
+                        Errorf($"{what}: {e.Summary}, want {key}");
+                    }
+                }
+                await Expect("read an unknown store", ErrorKey.KnowledgeStoreNotFound, () => c.GetKnowledgeStoreAsync(ghost, ct));
+                await Expect("upload to an unknown store", ErrorKey.KnowledgeStoreNotFound, () =>
+                    c.UploadKnowledgeDocumentAsync(ghost, new KnowledgeUpload { File = new MemoryStream(Encoding.UTF8.GetBytes("# Nothing\n\nNo store holds this.\n")), FileName = "ghost.md" }, ct));
+                await Expect("delete an unknown store", ErrorKey.KnowledgeStoreNotFound, () => c.DeleteKnowledgeStoreAsync(ghost, ct));
+                await Expect("delete an unknown document", ErrorKey.KnowledgeDocumentNotFound, () => c.DeleteKnowledgeDocumentAsync(store.Id, Guid.NewGuid().ToString(), ct));
+            });
+
+            // The step returns at once when the uploads did not finish, so the finally's errors still
+            // reach the failure message below.
+            await StepAsync("tools", async () =>
+            {
+                if (!uploaded)
+                {
+                    output.WriteLine("the knowledge tools are not called: the uploads did not finish");
+                    return;
+                }
+                // Another server instance keeps a store's catalog for up to 60 seconds, and one loaded
+                // before the test's last write refuses the store or lists the company without it.
+                // Wait until 65 seconds after that write; a server on this machine is one instance.
+                if (!IsLoopback(Environment.GetEnvironmentVariable("PLEXON_BASE_URL")))
+                {
+                    if (lastWrite.AddSeconds(65) - DateTimeOffset.UtcNow is { } wait && wait > TimeSpan.Zero)
+                    {
+                        output.WriteLine($"waiting {(int)Math.Ceiling(wait.TotalSeconds)}s for the other instances' catalogs to pass the last write");
+                        await Task.Delay(wait);
+                    }
+                }
+                else
+                {
+                    output.WriteLine("the server is on this machine: no catalog to wait out");
+                }
+
+                var slug = (await c.GetKnowledgeStoreAsync(store.Id, Within(TimeSpan.FromMinutes(1)))).Store.Slug;
+
+                // Every served answer names its fee; a refusal names none and is free.
+                var served = 0;
+                var spent = 0L;
+                void Fee(string what, KnowledgeMetered? m)
+                {
+                    served++;
+                    if (m is not { CostMicrocredits: > 0 })
+                    {
+                        Errorf($"{what}: a served answer with no fee: {m}");
+                        return;
+                    }
+                    spent += m.CostMicrocredits;
+                }
+                try
+                {
+                    // A store made seconds ago can be unknown, for up to a minute, to another
+                    // instance of the server. That refusal is free: wait and ask again, at most 7
+                    // times.
+                    var search = new KnowledgeSearchRequest
+                    {
+                        Query = "How much does a single kayak cost for an hour?",
+                        Queries = ["σωσίβιο υποχρεωτικό"],
+                        Stores = [store.Id],
+                        MaxResults = 5,
+                    };
+                    KnowledgeSearchResult found;
+                    for (var attempt = 1; ; attempt++)
+                    {
+                        try
+                        {
+                            found = await acct.KnowledgeSearchAsync(search, Within(TimeSpan.FromSeconds(90)));
+                            output.WriteLine($"search answered on try {attempt}");
+                            break;
+                        }
+                        catch (PlexonToolException e) when (attempt < 7)
+                        {
+                            output.WriteLine($"search try {attempt} refused, free: {e.Message}");
+                            await Task.Delay(TimeSpan.FromSeconds(10));
+                        }
+                    }
+                    Fee("search", found.Metered);
+                    var docs = new List<string>();
+                    for (var i = 0; i < found.Results.Count; i++)
+                    {
+                        var hit = found.Results[i];
+                        output.WriteLine($"result {i}: {hit.Store}, {hit.Document}, [{string.Join(" > ", hit.Path)}], score {hit.Score}, match [{string.Join(", ", hit.Match)}]");
+                        if (hit.Ref == "" || hit.Store != slug || hit.Document == "" || hit.Score <= 0)
+                        {
+                            Errorf($"result {i}: {hit}");
+                        }
+                        if (!docs.Contains(hit.Document))
+                        {
+                            docs.Add(hit.Document);
+                        }
+                    }
+                    bool From(string doc) => docs.Any(d => d.EndsWith(doc, StringComparison.Ordinal));
+                    if (!From(mdName) || !From(greekName))
+                    {
+                        Errorf($"the results came from [{string.Join(", ", docs)}], want both {mdName} and {greekName}");
+                    }
+                    Assert.True(found.Results.Count > 0, "the search found nothing");
+
+                    var reference = found.Results[0].Ref;
+                    var around = await acct.KnowledgeReadAsync(new KnowledgeReadRequest { Ref = reference, Before = 1, After = 1 }, Within(TimeSpan.FromSeconds(90)));
+                    Fee("ref read", around.Metered);
+                    if (around.Kind != KnowledgeReadKind.Passages || !(around.Passages ?? []).Any(p => p.Ref == reference))
+                    {
+                        Errorf($"the ref read is a \"{around.Kind}\" read of {around.Passages?.Count ?? 0} passages, without the ref's own");
+                    }
+
+                    // Nothing set: the library sends {} and the tool lists the company's stores.
+                    var stores = await acct.KnowledgeReadAsync(new KnowledgeReadRequest(), Within(TimeSpan.FromSeconds(90)));
+                    Fee("stores", stores.Metered);
+                    var listed = (stores.Stores ?? []).Any(s => s.Store == slug);
+                    if (stores.Kind != KnowledgeReadKind.Stores)
+                    {
+                        Errorf($"the stores read is a \"{stores.Kind}\" read");
+                    }
+                    else if (!listed && stores.Total > (stores.Stores?.Count ?? 0))
+                    {
+                        output.WriteLine($"the test's store is not on the first page of {stores.Total} stores");
+                    }
+                    else if (!listed)
+                    {
+                        Errorf($"the stores read does not list {slug}: {stores.Stores?.Count ?? 0} stores");
+                    }
+                    if (served != 3)
+                    {
+                        Errorf($"{served} served calls, want 3");
+                    }
+                }
+                finally
+                {
+                    output.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{served} served calls; the answers named {spent} microcredits ({spent / 1e6:0.00} credits)"));
+                }
+
+                try
+                {
+                    await acct.KnowledgeSearchAsync(new KnowledgeSearchRequest { Query = "kayak", Stores = [$"plexon-dotnet-live-{run}-nobody"] }, Within(TimeSpan.FromSeconds(90)));
+                    Errorf("a search of a store nobody has was served, want a PlexonToolException");
+                }
+                catch (PlexonToolException e)
+                {
+                    output.WriteLine($"unknown store, refused and free: {e.Message}");
+                }
+                try
+                {
+                    await acct.KnowledgeReadAsync(new KnowledgeReadRequest { Ref = $"kp_not_a_ref_{now}" }, Within(TimeSpan.FromSeconds(90)));
+                    Errorf("a read of a ref that is not one was served, want a PlexonToolException");
+                }
+                catch (PlexonToolException e)
+                {
+                    output.WriteLine($"not a ref, refused and free: {e.Message}");
+                }
+            });
+        }
+        finally
+        {
+            var ct = Within(TimeSpan.FromMinutes(2));
+            try
+            {
+                foreach (var s in (await c.GetKnowledgeStoresAsync(ct)).Stores.Where(s => s.Name.StartsWith(name, StringComparison.Ordinal) && !made.Contains(s.Id)))
+                {
+                    made.Add(s.Id);
+                }
+            }
+            catch (Exception e)
+            {
+                Errorf($"list the stores before the delete: {e.Message}");
+            }
+            foreach (var id in made)
+            {
+                try
+                {
+                    await c.DeleteKnowledgeStoreAsync(id, ct);
+                }
+                catch (PlexonException e) when (e.Key == ErrorKey.KnowledgeStoreNotFound)
+                {
+                }
+                catch (Exception e)
+                {
+                    Errorf($"delete store {id}: {e.Message}");
+                }
+            }
+            try
+            {
+                foreach (var s in (await c.GetKnowledgeStoresAsync(ct)).Stores.Where(Ours))
+                {
+                    Errorf($"store {s.Id} ({s.Slug}) is still listed after its delete");
+                }
+            }
+            catch (Exception e)
+            {
+                Errorf($"list the stores after the delete: {e.Message}");
+            }
         }
         NoErrors();
     }

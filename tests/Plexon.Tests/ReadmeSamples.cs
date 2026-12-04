@@ -369,6 +369,93 @@ internal static class ReadmeSamples
             Console.WriteLine($"The file could not be read: {e.Message}"); // nothing was charged
         }
     }
+
+    // Your company's knowledge.
+    private static async Task KnowledgeStoreAndUpload(PlexonClient client, CancellationToken ct)
+    {
+        var store = await client.CreateKnowledgeStoreAsync("Kayak Club Handbook",
+            new KnowledgeStoreChange()
+                .Slug("kayak-club")
+                .Description("Prices, safety rules and the season calendar.")
+                .Aliases("handbook"), ct);
+
+        await using var file = File.OpenRead("price-list.md");
+        var doc = await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload
+        {
+            File = file,
+            FileName = "price-list.md", // the extension picks the reader when the server knows it
+            Path = "rentals",           // a folder inside the store, optional
+        }, ct);
+        Console.WriteLine($"{doc.Id} {doc.Status} {doc.Passages} {doc.Unchanged}");
+    }
+
+    // When an upload is refused.
+    private static async Task KnowledgeNotUtf8(PlexonClient client, KnowledgeStore store, CancellationToken ct)
+    {
+        var data = await File.ReadAllBytesAsync("timokatalogos.txt", ct);
+        KnowledgeDocument doc;
+        try
+        {
+            doc = await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload { File = new MemoryStream(data), FileName = "timokatalogos.txt" }, ct);
+        }
+        catch (PlexonKnowledgeNotUtf8Exception)
+        {
+            doc = await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload
+            {
+                File = new MemoryStream(data), // the first try read the stream to its end
+                FileName = "timokatalogos.txt",
+                Encoding = "windows-1253",     // what the person said
+            }, ct);
+        }
+    }
+
+    private static async Task KnowledgeTooLarge(PlexonClient client, KnowledgeStore store, KnowledgeUpload upload, CancellationToken ct)
+    {
+        try
+        {
+            await client.UploadKnowledgeDocumentAsync(store.Id, upload, ct);
+        }
+        catch (PlexonException ex) when (ex.Key == ErrorKey.KnowledgeFileTooLarge)
+        {
+            Console.Error.WriteLine($"{ex.Message} (limit {ex.LimitName})");
+        }
+    }
+
+    // Moving from an OpenAI vector store.
+    private static async Task KnowledgeImport(PlexonClient client, string openAiKey, CancellationToken ct)
+    {
+        var import = new OpenAiImport { ApiKey = openAiKey, VectorStoreId = "vs_abc123", Prune = true };
+        var res = await client.ImportOpenAiVectorStoreAsync(import, ct);
+        for (var tries = 0; !res.Done && res.Imported > 0 && tries < 5; tries++)
+        {
+            res = await client.ImportOpenAiVectorStoreAsync(import, ct); // picks up where the last run stopped
+        }
+        Console.WriteLine($"{res.Imported} {res.Skipped} {res.Failed.Count} {res.RemovedUpstream}");
+    }
+
+    // Searching and reading.
+    private static async Task KnowledgeSearchAndRead(PlexonClient client, CancellationToken ct)
+    {
+        var account = client.Account("cust-4821");
+        var found = await account.KnowledgeSearchAsync(new KnowledgeSearchRequest
+        {
+            Query = "How much is a single kayak for an hour?",
+            Queries = ["single kayak hourly price"],
+            Stores = ["kayak-club"],
+            MaxResults = 5,
+        }, ct);
+        foreach (var hit in found.Results)
+        {
+            Console.WriteLine($"{hit.Score} {hit.Document} {string.Join(" > ", hit.Path)} {hit.Text}");
+        }
+        Console.WriteLine(found.Metered?.Credits ?? 0); // 0.1
+
+        var around = await account.KnowledgeReadAsync(new KnowledgeReadRequest { Ref = found.Results[0].Ref, Before = 1, After = 1 }, ct);
+        foreach (var p in around.Passages ?? [])
+        {
+            Console.WriteLine(p.Text);
+        }
+    }
 }
 
 /// <summary>

@@ -46,6 +46,7 @@ internal sealed class OpeningHours
 [JsonSerializable(typeof(WeatherArgs))]
 [JsonSerializable(typeof(Usd))]
 [JsonSerializable(typeof(TestFrame))]
+[JsonSerializable(typeof(OpenAiImport))]
 internal sealed partial class TestJsonContext : JsonSerializerContext
 {
 }

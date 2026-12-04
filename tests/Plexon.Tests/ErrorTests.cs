@@ -175,7 +175,8 @@ public class ErrorTests
             ErrorKey.ServerRestarting, ErrorKey.RateLimited, ErrorKey.CreditsInUse, ErrorKey.ProcessingFailed,
             ErrorKey.SummarizerFailed, ErrorKey.InternalError, ErrorKey.InternalErrorSpaced, ErrorKey.GenerationFailed,
             ErrorKey.ImageFailed, ErrorKey.ImageBusy, ErrorKey.VideoFailed, ErrorKey.VideoBusy, ErrorKey.MusicFailed,
-            ErrorKey.TtsFailed, ErrorKey.TranscribeFailed, ErrorKey.CreditsUnavailable,
+            ErrorKey.TtsFailed, ErrorKey.TranscribeFailed, ErrorKey.CreditsUnavailable, ErrorKey.KnowledgeBusy,
+            ErrorKey.KnowledgeUploadTimeout, ErrorKey.OpenAiUnreachable,
         ];
         foreach (var k in AllKeys())
         {
@@ -248,6 +249,22 @@ public class ErrorTests
         ("KeyTranscribeFailed", "transcribe_failed"),
         ("KeyCreditsUnavailable", "credits_unavailable"),
         ("KeyServerRestarting", "server_restarting"),
+        ("KeyKnowledgeStoreNotFound", "knowledge_store_not_found"),
+        ("KeyKnowledgeDocumentNotFound", "knowledge_document_not_found"),
+        ("KeyKnowledgeSlugTaken", "knowledge_slug_taken"),
+        ("KeyKnowledgeFileTooLarge", "knowledge_file_too_large"),
+        ("KeyKnowledgeQuotaExceeded", "knowledge_quota_exceeded"),
+        ("KeyKnowledgeStoreTooLarge", "knowledge_store_too_large"),
+        ("KeyKnowledgeFormatUnsupported", "knowledge_format_unsupported"),
+        ("KeyKnowledgeFileUnreadable", "knowledge_file_unreadable"),
+        ("KeyKnowledgeFileNotUTF8", "knowledge_file_not_utf8"),
+        ("KeyKnowledgeFileScanned", "knowledge_file_scanned"),
+        ("KeyKnowledgeUploadTimeout", "knowledge_upload_timeout"),
+        ("KeyKnowledgeBusy", "knowledge_busy"),
+        ("KeyKnowledgeUnavailable", "knowledge_unavailable"),
+        ("KeyOpenAIKeyRefused", "openai_key_refused"),
+        ("KeyOpenAIVectorStoreNotFound", "openai_vector_store_not_found"),
+        ("KeyOpenAIUnreachable", "openai_unreachable"),
     ];
 
     // Every constant of ErrorKey, by name and value, is Go's, and nothing more.
@@ -258,7 +275,7 @@ public class ErrorTests
         var fields = typeof(ErrorKey).GetFields(BindingFlags.Public | BindingFlags.Static)
             .Where(f => f.IsLiteral)
             .ToDictionary(f => f.Name, f => (string)f.GetRawConstantValue()!, StringComparer.OrdinalIgnoreCase);
-        Assert.Equal(59, GoKeys.Length);
+        Assert.Equal(75, GoKeys.Length);
         foreach (var (name, value) in GoKeys)
         {
             var cs = name["Key".Length..];

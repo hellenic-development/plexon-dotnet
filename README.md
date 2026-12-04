@@ -2,7 +2,7 @@
 
 A C# client for the [Plexon API](https://plexon.ai/api/), the pay as you go API a company uses to serve its own customers with Plexon's models.
 
-It covers every route a key can call: chat (whole or streamed, with tools, web search or an answer in a JSON schema), pictures, clips, songs, speech, transcription, the hosted tools (nutrition, web search and page reads), balances, and the company's money routes (pool, accounts, top ups, ledgers, desktop access).
+It covers every route a key can call: chat (whole or streamed, with tools, web search or an answer in a JSON schema), pictures, clips, songs, speech, transcription, the hosted tools (nutrition, Medical Reference, web search and page reads, text from a document), the company's knowledge stores and the two tools that search them, balances, and the company's money routes (pool, accounts, top ups, ledgers, desktop access).
 
 ```
 dotnet add package Plexon
@@ -214,7 +214,7 @@ What the model does with these switches depends on what it is told and what it h
 
 ## Hosted tools, and the web beside your own tools
 
-Plexon runs tools you can offer the model next to your own, among them `plexon_nutrition`, a food lookup, two that reach the public web, `plexon_web_search` and `plexon_read_url`, and `plexon_ocr`, which reads the text of a document ([below](#text-from-a-document-or-a-picture)). `GetHostedToolsAsync` lists them, `ToTool()` gives each in the shape `ChatRequest.Tools` takes, and `RunToolCallAsync` forwards a call the model made and answers the message to send back.
+Plexon runs tools you can offer the model next to your own: `plexon_nutrition`, a food lookup; the 16 `medical_*` tools of Medical Reference; two that reach the public web, `plexon_web_search` and `plexon_read_url`; `plexon_ocr`, which reads the text of a document ([below](#text-from-a-document-or-a-picture)); and `plexon_knowledge_search` and `plexon_knowledge_read`, which read your company's own documents ([further down](#your-companys-knowledge)). `GetHostedToolsAsync` lists them, `ToTool()` gives each in the shape `ChatRequest.Tools` takes, and `RunToolCallAsync` forwards a call the model made and answers the message to send back.
 
 ```csharp
 var hosted = await account.GetHostedToolsAsync(ct); // one request an hour, free
@@ -258,7 +258,7 @@ throw new InvalidOperationException("no answer after 4 rounds of tool calls");
 
 A search that returned results costs 0.12 credits. A read costs 0.12 credits for each page it returned. An empty search, a page that could not be read, and a call Plexon refused or could not run cost nothing. Two calls are charged though they may not help: a search that found only weak matches comes back with a note that says so, and a page too large to hand on is charged and says so in its entry. A read that fails as a whole after some of its pages were read is still charged for those pages. A call you cancel still runs to its end on Plexon and is charged for what it found, so give a read time to finish: a page can take up to 30 seconds.
 
-Listing and the nutrition tool are free, and a search answers in about a second. The tool's answer does not carry its cost: each charged call is one row of the account's history (`client.GetAccountHistoryAsync`), with the task `web_search` or `read_url`. A call can be refused before it runs, as a `PlexonException` with the key `feature_not_included`, `credits_exhausted`, `credits_in_use`, `credits_unavailable` or `rate_limited`. An answer marked `IsError` is not a refusal: it says what was wrong with the arguments, and `RunToolCallAsync` hands it to the model as a message so it can correct itself.
+The food lookup and each Medical Reference tool cost 0.1 credit for every call they served, a lookup that found nothing included. A call the tool turned away with a sentence, a source that was busy and a fault on Plexon's side cost nothing. Listing is free, and a search answers in about a second. The tool's answer does not carry its cost: each charged call is one row of the account's history (`client.GetAccountHistoryAsync`), with the task `nutrition`, `medical`, `web_search`, `read_url`, `ocr` or `knowledge`. The two knowledge tools are the exception and name their fee in the answer. A call can be refused before it runs, as a `PlexonException` with the key `feature_not_included`, `credits_exhausted`, `credits_in_use`, `credits_unavailable` or `rate_limited`. An answer marked `IsError` is not a refusal: it says what was wrong with the arguments, and `RunToolCallAsync` hands it to the model as a message so it can correct itself.
 
 You can also call a tool yourself:
 
@@ -302,6 +302,138 @@ By address, send `new OcrRequest { Url = signedLink }` instead. The address must
 - A Plexon server reads two large files at a time. A third answers `rate_limited` with a `RetryAfter`. A file by address does not count against that, so prefer `Url` for large files.
 - The file goes to a text recognition service outside Plexon, and Plexon keeps no copy of it or of the text.
 - The model can call the tool too: it is in `GetHostedToolsAsync` as `plexon_ocr`, and a model calls it with an address, since it cannot write a file's bytes.
+
+## Your company's knowledge
+
+A knowledge store holds your company's own documents: a price list, the safety rules, a staff handbook. Plexon keeps them, and the model searches and reads them through two hosted tools. The server reads md, txt, html, csv, tsv, json, docx, xlsx and pdf files as they are, with no conversion on your side.
+
+```csharp
+var store = await client.CreateKnowledgeStoreAsync("Kayak Club Handbook",
+    new KnowledgeStoreChange()
+        .Slug("kayak-club")
+        .Description("Prices, safety rules and the season calendar.")
+        .Aliases("handbook"), ct);
+
+await using var file = File.OpenRead("price-list.md");
+var doc = await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload
+{
+    File = file,
+    FileName = "price-list.md", // the extension picks the reader when the server knows it
+    Path = "rentals",           // a folder inside the store, optional
+}, ct);
+Console.WriteLine($"{doc.Id} {doc.Status} {doc.Passages} {doc.Unchanged}");
+```
+
+A file with the same folder and name as a document of the store replaces it and keeps its id. When that document is ready and the bytes, the media type and the encoding are the same too, nothing is written and `doc.Unchanged` is true, so sending a whole folder again after one edit rewrites only the file that changed. A file that failed is read again, and refused again.
+
+The library streams the file from where the stream stands. A stream that can seek and has more than `PlexonClient.MaxKnowledgeFileBytes` (50 MB) left is refused without sending it; one that cannot seek is sent as it is. The server takes 25 MB unless Plexon changed that. It can also hold an upload for up to 30 seconds waiting for a free slot and up to 60 seconds reading the file, so give the cancellation token about two minutes beyond the transfer.
+
+When the name says nothing about the content, such as `README` or `notes.log`, set `MediaType = "text/plain"`. A PDF, a Word file or a workbook is read by its content under a name whose extension the server does not know, or under no extension, when `MediaType` is empty.
+
+`GetKnowledgeStoresAsync` lists the stores, with what your company stores and its limit (`UsedBytes`, `CapBytes`). `GetKnowledgeStoreAsync(id)` reads one store with its documents, failed ones included. `UpdateKnowledgeStoreAsync` changes what its `KnowledgeStoreChange` names and keeps the rest: `Aliases(...)` replaces the whole list and `NoAliases()` empties it. `RenameKnowledgeStoreAsync` changes the name alone. `DeleteKnowledgeDocumentAsync` and `DeleteKnowledgeStoreAsync` cannot be undone. These calls name a store by its id only; a slug or an alias in their place answers `ErrorKey.KnowledgeStoreNotFound`.
+
+### When an upload is refused
+
+Text saved in an older encoding is refused with a `PlexonKnowledgeNotUtf8Exception`. A Greek price list from an old Windows program is the usual case. Ask which encoding the file is in, then send it again:
+
+```csharp
+var data = await File.ReadAllBytesAsync("timokatalogos.txt", ct);
+KnowledgeDocument doc;
+try
+{
+    doc = await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload { File = new MemoryStream(data), FileName = "timokatalogos.txt" }, ct);
+}
+catch (PlexonKnowledgeNotUtf8Exception)
+{
+    doc = await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload
+    {
+        File = new MemoryStream(data), // the first try read the stream to its end
+        FileName = "timokatalogos.txt",
+        Encoding = "windows-1253",     // what the person said
+    }, ct);
+}
+```
+
+The refusal leaves a failed document in the store (`DocumentId` on the exception). It counts against your company's storage until the next upload of the same folder and name replaces it, or until you delete it with `DeleteKnowledgeDocumentAsync` and that id. A scan refused the same way stays too. The other refusals worth knowing:
+
+- A PDF whose pages are images, a scan with no text in it, is refused with a `PlexonKnowledgeScannedException`.
+- `ErrorKey.KnowledgeFileTooLarge` is a file over 25 MB unless Plexon changed that (`LimitName` is `bytes`), or one over a limit of the reader, such as `pages` or `cells`. Show the server's `Message`: for a workbook it says to upload the sheet as csv.
+- A file the server cannot place by its extension, its media type or its content, a `.zip` for example, answers `ErrorKey.KnowledgeFormatUnsupported` and leaves nothing behind.
+- An empty file, a name over 255 bytes, a bad folder path, an encoding the server does not know or a store that already holds 10,000 documents answers `ErrorKey.InvalidRequest` with the server's sentence.
+- `ErrorKey.KnowledgeQuotaExceeded` means your company's storage is full. Delete documents, or ask Plexon for more room.
+- `ErrorKey.KnowledgeBusy`: the server is reading other documents. Try again in a minute.
+- `ErrorKey.KnowledgeUploadTimeout` means the upload stopped before the whole file arrived (30 seconds with no byte, or 5 minutes in all). Send it again.
+
+```csharp
+catch (PlexonException ex) when (ex.Key == ErrorKey.KnowledgeFileTooLarge)
+{
+    Console.Error.WriteLine($"{ex.Message} (limit {ex.LimitName})");
+}
+```
+
+### Moving from an OpenAI vector store
+
+```csharp
+var import = new OpenAiImport { ApiKey = openAiKey, VectorStoreId = "vs_abc123", Prune = true };
+var res = await client.ImportOpenAiVectorStoreAsync(import, ct);
+for (var tries = 0; !res.Done && res.Imported > 0 && tries < 5; tries++)
+{
+    res = await client.ImportOpenAiVectorStoreAsync(import, ct); // picks up where the last run stopped
+}
+Console.WriteLine($"{res.Imported} {res.Skipped} {res.Failed.Count} {res.RemovedUpstream}");
+```
+
+The OpenAI key is used for that one run and kept nowhere. The vector store's id becomes an alias of the new store, so code that named the vector store can go on naming it. A second import of the same vector store is a sync: files the store already holds are skipped and new ones added, and with `Prune` the documents whose file is gone from OpenAI are deleted. Documents you uploaded yourself are never touched. A run has 10 minutes. Files that could not be stored are in `Failed`, each with a sentence. `Done == false` has two causes, and neither is an exception. The 10 minutes ran out: call again and it picks up the rest (`Store` can be null then). Or a limit stopped it, your company's storage, the store's size or its 10,000 documents: the reason is the last entry of `Failed`, and every later run stops at the same file until you make room. That is why the loop above ends when a run stored nothing.
+
+### Searching and reading
+
+```csharp
+var account = client.Account("cust-4821");
+var found = await account.KnowledgeSearchAsync(new KnowledgeSearchRequest
+{
+    Query = "How much is a single kayak for an hour?",
+    Queries = ["single kayak hourly price"],
+    Stores = ["kayak-club"],
+    MaxResults = 5,
+}, ct);
+foreach (var hit in found.Results)
+{
+    Console.WriteLine($"{hit.Score} {hit.Document} {string.Join(" > ", hit.Path)} {hit.Text}");
+}
+Console.WriteLine(found.Metered?.Credits ?? 0); // 0.1
+```
+
+A result holds a `Ref`, the store's slug, the document's name, the headings above the passage in `Path`, and its text, cut at 4,000 characters with `Truncated` set. A score compares only with the other results of the same answer. `Stores` takes ids, slugs or aliases, up to 16; left empty it searches every store while your company has 16 or fewer. `Queries` takes up to 4 other wordings, and `MaxResults` 1 to 20, 6 by default.
+
+```csharp
+var around = await account.KnowledgeReadAsync(new KnowledgeReadRequest { Ref = found.Results[0].Ref, Before = 1, After = 1 }, ct);
+foreach (var p in around.Passages ?? [])
+{
+    Console.WriteLine(p.Text);
+}
+```
+
+The members you set pick one of five reads, and `Kind` says which came back (one of `KnowledgeReadKind`):
+
+- `Ref`: the passage with its neighbours, two either side unless you say otherwise (`passages`).
+- `Store` and `Document`: the document's outline, a ref for each heading (`outline`).
+- `Store`, `Document` and `Page`: one page of the document's text (`page`).
+- `Store` alone: the store's documents (`documents`).
+- Nothing at all: your company's stores (`stores`).
+
+A list comes 200 entries to a page, with `Total` and a `Note` that names the next page. A ref stops working when its document changes; search again for a fresh one. A refusal, a store your company does not have or a ref that no longer resolves, is a `PlexonToolException` with the tool's sentence.
+
+The model can use the two tools as well. `GetHostedToolsAsync` lists them with the others and `RunToolCallAsync` forwards the calls the model makes. The model names the stores itself, so a server that must fix which store a visitor can reach overwrites `stores` in a search's arguments before it forwards the call. A read needs its own fence, because a ref carries its store inside it: set `store` on a read that has no ref, and pass an answer on only when it names your store. [The example](#the-example) does both.
+
+### What it costs, and what Plexon keeps
+
+Managing stores, uploading and importing are free. Each search or read that was served costs 0.1 credit, a search that found nothing included, and the account the call was made for pays it. A refusal costs nothing. Unlike the other hosted tools, the answer says its fee: `Metered.CostMicrocredits`, 100,000 for 0.1 credit. That `Metered` is a `KnowledgeMetered` with that one member, not the `Metered` of a chat answer.
+
+Everything here takes a company key. The library refuses a store call on a user key before sending it. The two tools answer a user key on a pay as you go plan with a free refusal, and a user key on another plan is turned away before the tool with `feature_not_included` (403).
+
+The limits a caller meets: 25 MB a file unless Plexon changed that, 1 GB of source documents for the whole company unless Plexon raised yours, 16 stores in one search and 20 results. Plexon waits up to 45 seconds for a tool's answer, so give the cancellation token more than that.
+
+A store's documents stay on Plexon's server, sealed, until your company deletes the document or the store. What a search returns is your own text, and the model reads it like anything a person wrote. A document can hold words meant to steer the model, the same as a customer's message.
 
 ## Answering in a JSON schema
 
@@ -407,6 +539,8 @@ catch (PlexonException ex) when (ex.Retryable)
 
 A stream that stops part way throws `PlexonStreamCutException` (the connection was lost) or `PlexonIdleTimeoutException` (it went silent), both a `PlexonStreamException`, which is an `IOException`. A cancelled token throws `OperationCanceledException`.
 
+The knowledge store calls have sixteen keys of their own, from `ErrorKey.KnowledgeStoreNotFound` to `ErrorKey.OpenAiUnreachable`; [When an upload is refused](#when-an-upload-is-refused) names the ones an upload meets. On such a refusal `ex.DocumentId` names the failed document it left in the store, and `ex.LimitName` the limit a file went over.
+
 `PlexonSchemaMismatchException` is not a `PlexonException`: the server served that call and charged it, and the library found that the answer does not match your schema (see [Answering in a JSON schema](#answering-in-a-json-schema)).
 
 ## What the library will not do for you
@@ -496,7 +630,9 @@ The amounts bind a person's own use: the desktop app, and the calls of a user ke
 dotnet run --project examples/CompanyChat -- --key plx_c_...
 ```
 
-Add `--web` to let it search the web and read links. The help desk then holds all three hosted tools on every message and the model picks by the question. A switch on the page sends a message down the one-call `WebTools` path instead, and the page shows the steps as they happen, the sources and the citations. It needs .NET 10.
+Add `--web` to let it search the web and read links. The help desk then offers the web search and the page reader beside the food lookup it always holds, and the model picks by the question. A switch on the page sends a message down the one-call `WebTools` path instead, and the page shows the steps as they happen, the sources and the citations. It needs .NET 10.
+
+Add `--knowledge <store>` and the help desk also offers the two knowledge tools, fixed to that one store; [the example's own README](examples/CompanyChat/README.md) says the rest.
 
 ## Options
 
@@ -514,21 +650,23 @@ A client is safe for concurrent use: make one and keep it. An `Account` is a sma
 
 ## Tests
 
-`dotnet test` runs against an in-process fake and needs no key. The live tests show as skipped.
+`dotnet test` runs against an in-process fake and needs no key, once for each target framework (net8.0 and net10.0). The live tests show as skipped.
 
-The live tests call a real server and spend real credits. They are skipped unless both variables are set. In bash:
+The live tests call a real server and spend real credits. They are skipped unless both variables are set. Give them one framework with `-f net10.0`: without it every live test runs once per framework and spends twice. In bash:
 
 ```
-PLEXON_BASE_URL=https://server.plexon.ai PLEXON_COMPANY_KEY=plx_c_... dotnet test --filter "FullyQualifiedName~LiveTests"
+PLEXON_BASE_URL=https://server.plexon.ai PLEXON_COMPANY_KEY=plx_c_... dotnet test -f net10.0 --filter "FullyQualifiedName~LiveTests"
 ```
 
 In PowerShell:
 
 ```
-$env:PLEXON_BASE_URL = "https://server.plexon.ai"; $env:PLEXON_COMPANY_KEY = "plx_c_..."; dotnet test --filter "FullyQualifiedName~LiveTests"
+$env:PLEXON_BASE_URL = "https://server.plexon.ai"; $env:PLEXON_COMPANY_KEY = "plx_c_..."; dotnet test -f net10.0 --filter "FullyQualifiedName~LiveTests"
 ```
 
 Add `PLEXON_LIVE_MEDIA=1` to also make one picture, one clip and one song (about one dollar in credits), `PLEXON_LIVE_MONEY=1` to move one dollar from the reserve to the pool and one to an account, and to test desktop access (it reads every desktop access route; only when your company's switch is off does it also change every setting and put it back, and `PLEXON_LIVE_GROUP` then names a group whose amount is changed too; with the switch on it changes nothing), and `PLEXON_LIVE_WEB=1` to run a search turn, a link read, a turn without web tools and one request the server refuses, then list the hosted tools and call `plexon_web_search` once and `plexon_read_url` once on one page (0.24 credits for the two tool calls, on top of the chat turns). `PLEXON_LIVE_STRUCTURED=1` runs one turn with a `ResponseFormat` and one with `ToolChoice.None`; both fail against a server that does not serve them yet. It also runs one report turn with a larger schema (twelve required members, an enum, a nested list): it logs whether the answer matched, its problems and its charge, sends one repair request when it did not match, and never fails on a mismatch. `PLEXON_LIVE_GROUP` names a user group, by id or slug, to send with every call.
+
+`PLEXON_LIVE_KNOWLEDGE=1` makes one knowledge store of its own, renames it, uploads a markdown file, a Greek text in windows-1253 (refused, then sent again with its encoding), a PDF of one empty page (refused as a scan) and a zip, checks the refusals and the not-found answers, then makes three served calls of the two knowledge tools (0.3 credits) and deletes the store, even when a step failed. It never touches a store it did not make. The tool calls go to the account `plexon-dotnet-live`, one fixed handle, so only the first run makes an account on the server; set `PLEXON_LIVE_HANDLE` to use one you already have.
 
 `dotnet test` sets no time limit, so the desktop access test always gets to put the settings back. A run you stop by hand (Ctrl+C, a killed process) puts nothing back: with the switch off it can leave the amounts emptied or set to the test's own figures, never the switch on without a share of 0.
 

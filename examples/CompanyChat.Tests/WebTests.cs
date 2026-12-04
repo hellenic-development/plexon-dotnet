@@ -535,7 +535,7 @@ public sealed class WebTests
     }
 
     /// <summary>Sends a chat body, reads its events until <paramref name="stopAt"/> says stop, and stops, as the page's Stop button does.</summary>
-    private static async Task<List<Event>> SayAndStopAsync(Visitor v, object body, Func<Event, bool> stopAt)
+    internal static async Task<List<Event>> SayAndStopAsync(Visitor v, object body, Func<Event, bool> stopAt)
     {
         using var cts = new CancellationTokenSource();
         using var req = new HttpRequestMessage(HttpMethod.Post, "/api/chat") { Content = JsonContent(body) };

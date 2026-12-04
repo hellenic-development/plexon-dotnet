@@ -35,11 +35,12 @@ internal sealed class WebSwitches
 }
 
 /// <summary>
-/// One event this server sends its page, in eight kinds: picture, delta, tool, step, results, cite,
-/// done, error. A tool is the food lookup running; a step is a sentence this server words about one
-/// step on the web; results are pages the turn found that the page had not been sent yet, with no
-/// number; a cite is a mark, by number, for the end of the text written so far, and carries its
-/// source, numbered, on its first citation.
+/// One event this server sends its page, in nine kinds: picture, delta, tool, step, results,
+/// passages, cite, done, error. A tool is the food lookup running; a step is a sentence this server
+/// words about one step on the web or in the company's documents; results are pages the turn found
+/// that the page had not been sent yet, with no number; passages are passages of the company's
+/// documents the turn found that the page had not been sent yet; a cite is a mark, by number, for
+/// the end of the text written so far, and carries its source, numbered, on its first citation.
 /// </summary>
 internal sealed record Event
 {
@@ -66,6 +67,16 @@ internal sealed record Event
     [JsonPropertyName("no_web")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool NoWeb { get; init; }
+
+    /// <summary>A passages event: the name of the store the passages came from.</summary>
+    [JsonPropertyName("store")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Store { get; init => field = string.IsNullOrEmpty(value) ? null : value; }
+
+    /// <summary>A passages event: the passages of the store the page had not been sent yet.</summary>
+    [JsonPropertyName("passages")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<PassageView>? Passages { get; init => field = value is { Count: 0 } ? null : value; }
 
     [JsonPropertyName("tokens")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -104,13 +115,39 @@ internal sealed record SourceView
 }
 
 /// <summary>
-/// What the page needs to show a reply that used the web again, beside its plain text: where its
-/// citation marks sit, the sources they number, the other results the web turn found, and whether
-/// the web was not available.
+/// A passage of the company's documents, as the page lists it under a reply. Its text is clipped:
+/// the page shows a taste of it, and the model read the whole of it.
+/// </summary>
+internal sealed record PassageView
+{
+    /// <summary>The passage's ref. It is for this server alone, to list a passage once, and never goes to the page.</summary>
+    [JsonIgnore]
+    public string Ref { get; init; } = "";
+
+    [JsonPropertyName("document")]
+    public string Document { get; init; } = "";
+
+    /// <summary>The headings above the passage, outermost first.</summary>
+    [JsonPropertyName("path")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Path { get; init => field = value is { Count: 0 } ? null : value; }
+
+    [JsonPropertyName("key")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Key { get; init => field = string.IsNullOrEmpty(value) ? null : value; }
+
+    [JsonPropertyName("text")]
+    public string Text { get; init; } = "";
+}
+
+/// <summary>
+/// What the page needs to show a reply again, beside its plain text: where its citation marks sit,
+/// the sources they number, the other results the web turn found, whether the web was not
+/// available, and the passages of the company's documents the turn found.
 /// </summary>
 internal sealed record View
 {
-    /// <summary>The view of a reply that used no web.</summary>
+    /// <summary>The view of a reply that used no web and no documents.</summary>
     public static readonly View None = new();
 
     public IReadOnlyList<Mark>? Marks { get; init => field = value is { Count: 0 } ? null : value; }
@@ -123,7 +160,13 @@ internal sealed record View
 
     public bool NoWeb { get; init; }
 
-    public bool IsEmpty => Marks is null && Sources is null && Results is null && !NoWeb;
+    /// <summary>The name of the knowledge store the <see cref="Passages"/> came from.</summary>
+    public string? Store { get; init => field = string.IsNullOrEmpty(value) ? null : value; }
+
+    /// <summary>The passages of the company's documents the turn's knowledge tools found or read, each listed once.</summary>
+    public IReadOnlyList<PassageView>? Passages { get; init => field = value is { Count: 0 } ? null : value; }
+
+    public bool IsEmpty => Marks is null && Sources is null && Results is null && !NoWeb && Passages is null;
 }
 
 /// <summary>One line of the transcript the page shows after a reload: the words, the pictures, and the view of a reply.</summary>
@@ -155,9 +198,17 @@ internal sealed record Line
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool NoWeb { get; set; }
 
-    /// <summary>True when the line carries no view of the web.</summary>
+    [JsonPropertyName("store")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Store { get; set; }
+
+    [JsonPropertyName("passages")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<PassageView>? Passages { get; set; }
+
+    /// <summary>True when the line carries no view of the web and no passages.</summary>
     [JsonIgnore]
-    public bool ViewIsEmpty => Marks is not { Count: > 0 } && Sources is not { Count: > 0 } && Results is not { Count: > 0 } && !NoWeb;
+    public bool ViewIsEmpty => Marks is not { Count: > 0 } && Sources is not { Count: > 0 } && Results is not { Count: > 0 } && !NoWeb && Passages is not { Count: > 0 };
 
     /// <summary>Puts a reply's view on the line.</summary>
     public void SetView(View v)
@@ -166,6 +217,8 @@ internal sealed record Line
         Sources = v.Sources;
         Results = v.Results;
         NoWeb = v.NoWeb;
+        Store = v.Store;
+        Passages = v.Passages;
     }
 }
 
@@ -175,10 +228,19 @@ internal sealed class HistoryAnswer
     public IReadOnlyList<Line> Messages { get; init; } = [];
 }
 
+/// <summary>
+/// What this server offers the page: the web switches, shown only when it was started with
+/// <c>--web</c>, and the name of the knowledge store it reads, sent only when it was started with
+/// <c>--knowledge</c>.
+/// </summary>
 internal sealed class ConfigAnswer
 {
     [JsonPropertyName("web")]
     public bool Web { get; init; }
+
+    [JsonPropertyName("knowledge")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Knowledge { get; init; }
 }
 
 internal sealed class ErrorAnswer
@@ -249,6 +311,19 @@ internal sealed class WebToolPage
     public string? Error { get; set; }
 }
 
+/// <summary>The arguments of a call to one of the knowledge tools, as far as a step sentence needs them.</summary>
+internal sealed class KnowledgeToolArgs
+{
+    [JsonPropertyName("query")]
+    public string? Query { get; set; }
+
+    [JsonPropertyName("ref")]
+    public string? Ref { get; set; }
+
+    [JsonPropertyName("document")]
+    public string? Document { get; set; }
+}
+
 /// <summary>Every JSON shape of this example, read and written without reflection.</summary>
 [JsonSerializable(typeof(ChatInput))]
 [JsonSerializable(typeof(Event))]
@@ -261,4 +336,7 @@ internal sealed class WebToolPage
 [JsonSerializable(typeof(NewAccountAnswer))]
 [JsonSerializable(typeof(WebToolArgs))]
 [JsonSerializable(typeof(WebToolAnswer))]
+[JsonSerializable(typeof(KnowledgeToolArgs))]
+[JsonSerializable(typeof(Plexon.KnowledgeSearchRequest))]
+[JsonSerializable(typeof(Plexon.KnowledgeReadRequest))]
 internal sealed partial class ShopJson : JsonSerializerContext;

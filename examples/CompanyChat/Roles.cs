@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace CompanyChat;
 
 /// <summary>What one call to the model can do, for its role.</summary>
@@ -11,6 +13,12 @@ internal readonly record struct Scope
 
     /// <summary>The turn's tools include Plexon's web search and page reader.</summary>
     public bool HasWebTools { get; init; }
+
+    /// <summary>The turn's tools include the knowledge tools, which read the store named <see cref="StoreName"/>.</summary>
+    public bool HasKnowledge { get; init; }
+
+    /// <summary>The name of the knowledge store <c>--knowledge</c> named.</summary>
+    public string? StoreName { get; init; }
 
     /// <summary>The last round of a turn with tools: this call offers none.</summary>
     public bool LastRound { get; init; }
@@ -55,6 +63,22 @@ internal static class Roles
     private const string Web =
         "When a question needs more than the shop facts, search the web with the plexon_web_search tool. When the customer sends links, read them with the plexon_read_url tool, all of them in one call.";
 
+    // For a turn that holds the knowledge tools; {0} is the store's name. Its first line widens
+    // Common's "use only the shop facts": without it the model refuses to answer from the documents.
+    private const string Knowledge =
+        "Beside the shop facts you may also use the shop's stored documents, \"{0}\". The shop facts come first.\n" +
+        "For any question the shop facts do not answer, search the documents with the plexon_knowledge_search tool before you answer or say you do not know. Write query as a standalone phrase in the language the documents are written in, and put other wordings in queries.\n" +
+        "When a result is cut short or you need the text around it, read around it with the plexon_knowledge_read tool and the result's ref.\n" +
+        "When an answer comes from the documents, say which document.";
+
+    // Ends the knowledge lines of a turn without the web.
+    private const string KnowledgeEnd = "When the documents do not answer the question either, say so and suggest calling the shop.";
+
+    // Takes Web's place on a turn that also holds the knowledge tools: the documents come before
+    // the web.
+    private const string WebAfterKnowledge =
+        "When neither the shop facts nor the documents answer a question, say so, then search the web with the plexon_web_search tool. When the customer sends links, read them with the plexon_read_url tool, all of them in one call.";
+
     // For the last round of the tool loop, which offers no tools but keeps the role that names them.
     private const string LastRound = "No more lookups on this turn: answer from what you already have.";
 
@@ -84,14 +108,18 @@ internal static class Roles
 
     /// <summary>
     /// The role of one call. A turn with tools on a server without <c>--web</c> gets the role this
-    /// example has always sent, word for word, on every round but the last.
+    /// example has always sent, word for word, on every round but the last. With <c>--knowledge</c>
+    /// the knowledge lines come after the food lookup's and before the web's.
     /// </summary>
     public static string ShopRole(Scope c)
     {
+        var knowledge = string.Format(CultureInfo.InvariantCulture, Knowledge, string.Join(' ', (c.StoreName ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
         List<string> lines = c switch
         {
             { Web: not null } => [Common, ShopFirst, Both, Say, Picture],
+            { HasWebTools: true, HasKnowledge: true } => [Common, ShopFirst, Food, Picture, knowledge, WebAfterKnowledge, Say],
             { HasWebTools: true } => [Common, ShopFirst, Food, Picture, Web, Say],
+            { HasKnowledge: true } => [Common, Tools, knowledge, KnowledgeEnd],
             { Tools: true } => [Common, Tools],
             _ => [Common, Picture],
         };

@@ -268,10 +268,14 @@ public class HostedToolsTests
             fs.Last().BodyText);
         Assert.Equal("application/json", fs.Last().Header("Content-Type"));
 
+        // The id counter is shared by every client in the process, and other test classes run at
+        // the same time, so the second id is only known to be greater than the first.
         var output = await acct.CallHostedToolAsync("plexon_nutrition");
         Assert.Equal("", output.Text);
+        var second = fs.Last().Json().GetProperty("id").GetInt64();
+        Assert.True(second > first, $"the second id {second} is not greater than the first {first}");
         Assert.Equal(
-            $$$"""{"jsonrpc":"2.0","id":{{{first + 1}}},"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"arguments":{},"name":"plexon_nutrition"}}""",
+            $$$"""{"jsonrpc":"2.0","id":{{{second}}},"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"arguments":{},"name":"plexon_nutrition"}}""",
             fs.Last().BodyText);
     }
 

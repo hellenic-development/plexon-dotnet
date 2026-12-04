@@ -4,21 +4,25 @@ using Plexon;
 namespace CompanyChat;
 
 /// <summary>
-/// The program's settings: <c>--key</c>, <c>--addr</c>, <c>--server</c> and <c>--web</c>, each
-/// written with one dash or two, as <c>--key value</c> or <c>--key=value</c>. The key, the address
-/// and the server default to environment variables, so a deployment can keep the key out of its
-/// command line. A flag wins over its variable. <c>--web</c> has no variable: the web is switched on
-/// where the server starts.
+/// The program's settings: <c>--key</c>, <c>--addr</c>, <c>--server</c>, <c>--web</c> and
+/// <c>--knowledge</c>, each written with one dash or two, as <c>--key value</c> or
+/// <c>--key=value</c>. The key, the address, the server and the knowledge store default to
+/// environment variables, so a deployment can keep the key out of its command line. A flag wins
+/// over its variable. <c>--web</c> has no variable: the web is switched on where the server starts.
 /// </summary>
 /// <param name="Key">The company key, <c>plx_c_...</c>.</param>
 /// <param name="Addr">The address this server listens on.</param>
 /// <param name="Server">The Plexon server.</param>
 /// <param name="Web">Whether the help desk may search the web and read links.</param>
+/// <param name="Knowledge">
+/// The knowledge store of the company the help desk may search and read, by its id, slug or alias.
+/// Empty for none.
+/// </param>
 /// <param name="Rest">
 /// Every other argument, handed on to ASP.NET Core as its own command line (such as
 /// <c>--environment</c>, or the settings a test host passes).
 /// </param>
-internal sealed record Settings(string Key, string Addr, string Server, bool Web, string[] Rest)
+internal sealed record Settings(string Key, string Addr, string Server, bool Web, string Knowledge, string[] Rest)
 {
     private const string Help = """
         Usage: dotnet run --project examples/CompanyChat -- [flags]
@@ -31,6 +35,8 @@ internal sealed record Settings(string Key, string Addr, string Server, bool Web
                 the Plexon server (default $PLEXON_BASE_URL, else "https://server.plexon.ai")
           --web
                 let the help desk search the web and read links (each search or page read costs credits)
+          --knowledge string
+                let the help desk search and read this knowledge store of the company, by its id, slug or alias (each search or read costs credits; default $PLEXON_KNOWLEDGE_STORE)
 
         Any other argument goes to ASP.NET Core as it is.
         """;
@@ -50,6 +56,7 @@ internal sealed record Settings(string Key, string Addr, string Server, bool Web
         var addr = EnvOr("ADDR", "localhost:8090");
         var server = EnvOr("PLEXON_BASE_URL", PlexonClient.DefaultBaseUrl);
         var web = false;
+        var knowledge = env("PLEXON_KNOWLEDGE_STORE") ?? "";
         var rest = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -81,7 +88,7 @@ internal sealed record Settings(string Key, string Addr, string Server, bool Web
                         return Fail(err, $"invalid value \"{value}\" for flag -web");
                     }
                     break;
-                case "key" or "addr" or "server":
+                case "key" or "addr" or "server" or "knowledge":
                     if (value is null)
                     {
                         if (i + 1 >= args.Length)
@@ -94,7 +101,8 @@ internal sealed record Settings(string Key, string Addr, string Server, bool Web
                     {
                         "key" => key = value,
                         "addr" => addr = value,
-                        _ => server = value,
+                        "server" => server = value,
+                        _ => knowledge = value,
                     };
                     break;
                 default:
@@ -102,7 +110,7 @@ internal sealed record Settings(string Key, string Addr, string Server, bool Web
                     break;
             }
         }
-        return (new Settings(key, addr, server, web, [.. rest]), 0);
+        return (new Settings(key, addr, server, web, knowledge, [.. rest]), 0);
     }
 
     /// <summary>

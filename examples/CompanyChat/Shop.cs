@@ -14,7 +14,12 @@ namespace CompanyChat;
 internal delegate Task<string> PictureFetcher(string link, CancellationToken cancellationToken);
 
 /// <summary>The company server: the customers' sessions, and the routes the page calls.</summary>
-internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPicture, ILogger<Shop> log)
+/// <param name="client">The company's client.</param>
+/// <param name="web">The <c>--web</c> flag.</param>
+/// <param name="store">The store <c>--knowledge</c> named, null when it was not set.</param>
+/// <param name="fetchPicture">Downloads a picture link.</param>
+/// <param name="log">The log.</param>
+internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, PictureFetcher fetchPicture, ILogger<Shop> log)
 {
     private const string CookieName = "ck_session";
     private static readonly TimeSpan SessionIdle = TimeSpan.FromHours(2);
@@ -30,7 +35,7 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
     /// </summary>
     public const int MaxToolRounds = 3;
 
-    private const string NotAvailable = "The tool is not available right now.";
+    private const string NotAvailable = KnowledgeDesk.ToolUnavailable;
     private const string WaitForTheAnswer = "Wait for the answer to finish first.";
 
     private readonly Lock _mu = new();
@@ -99,11 +104,12 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
         WriteJsonAsync(http, status, new ErrorAnswer { Error = message }, ShopJson.Default.ErrorAnswer);
 
     /// <summary>
-    /// Tells the page which controls this server offers. Today that is one: the web switches, shown
-    /// only when the server was started with <c>--web</c>.
+    /// Tells the page what this server offers: the web switches, shown only when the server was
+    /// started with <c>--web</c>, and the name of the knowledge store it reads, sent only when it was
+    /// started with <c>--knowledge</c>.
     /// </summary>
     private Task Config(HttpContext http) =>
-        WriteJsonAsync(http, 200, new ConfigAnswer { Web = web }, ShopJson.Default.ConfigAnswer);
+        WriteJsonAsync(http, 200, new ConfigAnswer { Web = web, Knowledge = store?.Name }, ShopJson.Default.ConfigAnswer);
 
     /// <summary>
     /// Answers the transcript, for a page that was reloaded, as the live page showed it.
@@ -360,10 +366,11 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
         // A turn holds Plexon's tools, or the web inside one call, never both: Plexon refuses web
         // tools sent with tools, before anything is spent.
         //
-        // An ordinary message holds every tool Plexon runs, and the model picks by the question:
-        // the food lookup, and with --web the web search and the page reader beside it. Search in
-        // one call is the cheaper way for a message that needs no tool of the shop's own: one call
-        // that searches and reads links inside itself, so the food lookup is not there for it.
+        // An ordinary message holds the tools this help desk offers (Offers), and the model picks by
+        // the question: the food lookup, with --web the web search and the page reader, and with
+        // --knowledge the search and read of the company's documents. Search in one call is the
+        // cheaper way for a message that needs no tool of the shop's own: one call that searches
+        // and reads links inside itself, so the food lookup is not there for it.
         //
         // That switch starts off on the page and stays as the visitor set it. Plexon caches a call
         // with web tools apart from one without: a conversation that keeps one choice keeps its
@@ -377,6 +384,8 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
             Web = webTools,
             Tools = tools.Count > 0,
             HasWebTools = tools.Any(t => WebPages.IsWebTool(t.Name)),
+            HasKnowledge = tools.Any(t => KnowledgeDesk.IsKnowledgeTool(t.Name)),
+            StoreName = store?.Name,
             SearchedBefore = sess.Searched,
         };
         bool Offered(string name) => tools.Any(t => t.Name == name);
@@ -385,6 +394,14 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
         var tokens = 0;
         var micro = 0L; // the turn's cost in microcredits, over all its calls
         var cites = new Citer(); // the reply's sources and its citation marks
+        var docs = new Shelf(); // the passages of the company's documents the turn found
+
+        // What the page needs to show the turn's reply again.
+        View TurnView(bool noWeb)
+        {
+            var v = cites.View(noWeb);
+            return docs.List.Count > 0 ? v with { Store = store?.Name, Passages = [.. docs.List] } : v;
+        }
 
         async Task FailAsync(Exception err)
         {
@@ -396,7 +413,7 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
                 // only for replies, and KeepView overwrites the slot.
                 sess.Conv.Truncate(mark + 1);
                 sess.Conv.Add(Message.AssistantText(shown.ToString()));
-                sess.KeepView(mark + 1, cites.View(false));
+                sess.KeepView(mark + 1, TurnView(false));
                 sess.Searched = sess.Searched || webTools is not null;
                 return;
             }
@@ -496,7 +513,7 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
                 // sources with their addresses in its words.
                 var noWeb = webTools is not null && reply.Web is { Served: false };
                 sess.Conv.Add(reply.ToMessage());
-                sess.KeepView(sess.Conv.Count - 1, cites.View(noWeb));
+                sess.KeepView(sess.Conv.Count - 1, TurnView(noWeb));
                 sess.Searched = sess.Searched || (webTools is not null && !noWeb);
                 await SendAsync(new Event { Type = "done", NoWeb = noWeb, Tokens = tokens, Cost = micro / 1e6 });
                 return;
@@ -530,11 +547,39 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
                     sess.Conv.Add(Message.ToolResult(call, NotAvailable));
                     continue;
                 }
+                if (KnowledgeDesk.IsKnowledgeTool(name) && store is not null)
+                {
+                    // The store is the flag's, whatever the model asked for.
+                    await SendAsync(new Event { Type = "step", Text = KnowledgeDesk.Step(call, store.Name) });
+                    log.LogInformation("chat for {Handle}: running {Tool}", sess.Handle, name);
+                    KnowledgeAnswer ans;
+                    try
+                    {
+                        ans = await RunKnowledgeAsync(acct, store, call, ct);
+                    }
+                    catch (Exception) when (ct.IsCancellationRequested)
+                    {
+                        await FailAsync(new OperationCanceledException(ct));
+                        return;
+                    }
+                    catch (Exception e)
+                    {
+                        log.LogWarning("tool {Tool} for {Handle}: {Error}", name, sess.Handle, Describe(e));
+                        ans = KnowledgeAnswer.Sentence(NotAvailable);
+                    }
+                    micro += ans.Cost;
+                    if (docs.Add(ans.Passages) is { Count: > 0 } fresh)
+                    {
+                        await SendAsync(new Event { Type = "passages", Store = store.Name, Passages = fresh });
+                    }
+                    sess.Conv.Add(Message.ToolResult(call, ans.Text));
+                    continue;
+                }
                 await SendAsync(WebPages.IsWebTool(name) ? new Event { Type = "step", Text = WebPages.ToolStep(call) } : new Event { Type = "tool" });
                 if (call.Function.Arguments.Trim() is { Length: > 0 } args && !IsJson(args))
                 {
                     // Plexon would never see it. The model can correct it.
-                    sess.Conv.Add(Message.ToolResult(call, "The arguments of that call were not valid JSON."));
+                    sess.Conv.Add(Message.ToolResult(call, KnowledgeDesk.BadArguments));
                     continue;
                 }
                 log.LogInformation("chat for {Handle}: running {Tool}", sess.Handle, name);
@@ -564,22 +609,109 @@ internal sealed class Shop(PlexonClient client, bool web, PictureFetcher fetchPi
     }
 
     /// <summary>
-    /// The tools Plexon runs, in the shape a chat request takes: plexon_nutrition, a food lookup,
-    /// and the two that reach the web, which a server started without <c>--web</c> leaves out. The
-    /// library keeps the list for an hour. A failure here is not worth losing the turn over: the
-    /// assistant then answers without tools.
+    /// The tools Plexon runs that this help desk offers, in the shape a chat request takes and in
+    /// the order Plexon lists them. The library keeps the list for an hour. A failure here is not
+    /// worth losing the turn over: the assistant then answers without tools.
     /// </summary>
     private async Task<IReadOnlyList<Tool>> HostedToolsAsync(Account acct, CancellationToken ct)
     {
         try
         {
             var hosted = await acct.GetHostedToolsAsync(ct);
-            return [.. hosted.Where(t => web || !WebPages.IsWebTool(t.Name)).Select(t => t.ToTool())];
+            return [.. hosted.Where(t => Offers(t.Name)).Select(t => t.ToTool())];
         }
         catch (Exception e)
         {
             log.LogWarning("hosted tools: {Error}", Describe(e));
             return [];
+        }
+    }
+
+    /// <summary>
+    /// Whether this help desk offers a tool. The list is fixed: the food lookup always, the web pair
+    /// with <c>--web</c>, the knowledge pair with <c>--knowledge</c>. Plexon lists more tools than
+    /// these, and lists new ones over time, and none of them is sent: a bakery's help desk has no
+    /// use for a drug lookup, and every tool in a request is input the model reads on every call.
+    /// </summary>
+    private bool Offers(string name) => name switch
+    {
+        NutritionTool => true,
+        WebPages.ToolWebSearch or WebPages.ToolReadUrl => web,
+        Account.KnowledgeSearchTool or Account.KnowledgeReadTool => store is not null,
+        _ => false,
+    };
+
+    /// <summary>The food lookup, which every turn with tools holds.</summary>
+    private const string NutritionTool = "plexon_nutrition";
+
+    /// <summary>
+    /// Runs one call of a knowledge tool for the model. The store is fixed by <c>--knowledge</c>
+    /// and never by the model's arguments, so nothing a visitor writes can make the help desk read
+    /// another store of the company:
+    /// <list type="bullet">
+    /// <item>A search is sent with the one store's id in <see cref="KnowledgeSearchRequest.Stores"/>,
+    /// whatever stores the model named, also none.</item>
+    /// <item>A read without a ref (or with a blank one, which the server reads as none) is sent
+    /// with the one store's id in <see cref="KnowledgeReadRequest.Store"/>, so a call with no
+    /// arguments lists that store's documents and never the company's stores.</item>
+    /// <item>A ref names its own passage, and a ref of another store of the same company resolves on
+    /// the server. So a read's answer is passed on only when it names this store: one that names
+    /// another store, or none (the company's list of stores), is dropped. The model reads
+    /// <see cref="KnowledgeDesk.NotOurStore"/>, the page gets nothing of it, and one log line names
+    /// both slugs. It was served, so its fee still counts.</item>
+    /// </list>
+    /// The model reads a served answer as the typed result in JSON, without its fee, and a refusal
+    /// as the tool's own sentence, so it can correct the call. Any other error is thrown, for the
+    /// loop to treat as it treats a failed tool.
+    /// </summary>
+    private async Task<KnowledgeAnswer> RunKnowledgeAsync(Account acct, DeskStore store, ToolCall call, CancellationToken ct)
+    {
+        try
+        {
+            if (call.Function.Name == Account.KnowledgeSearchTool)
+            {
+                if (KnowledgeDesk.DecodeArguments(call, ShopJson.Default.KnowledgeSearchRequest, out var notSearched) is not { } search)
+                {
+                    return KnowledgeAnswer.Sentence(notSearched);
+                }
+                if (string.IsNullOrWhiteSpace(search.Query))
+                {
+                    return KnowledgeAnswer.Sentence(KnowledgeDesk.EmptyQuery);
+                }
+                var found = await acct.KnowledgeSearchAsync(search with { Stores = [store.Id] }, ct);
+                return new KnowledgeAnswer(
+                    KnowledgeDesk.ForModel(found),
+                    [.. found.Results.Select(h => KnowledgeDesk.NewPassage(h.Ref, h.Document, h.Path, h.Key, h.Text))],
+                    found.Metered?.CostMicrocredits ?? 0);
+            }
+
+            if (KnowledgeDesk.DecodeArguments(call, ShopJson.Default.KnowledgeReadRequest, out var notRead) is not { } read)
+            {
+                return KnowledgeAnswer.Sentence(notRead);
+            }
+            // The server trims the ref, and a blank one is a read with no ref.
+            read = read with { Ref = read.Ref?.Trim() };
+            if (string.IsNullOrEmpty(read.Ref))
+            {
+                read = read with { Store = store.Id };
+            }
+            var res = await acct.KnowledgeReadAsync(read, ct);
+            var cost = res.Metered?.CostMicrocredits ?? 0;
+            // Every read this help desk may show names its store. The company's list of stores names
+            // none, and a store renamed since startup names another slug: both are dropped.
+            if (store.Slug.Length == 0 || res.Store != store.Slug)
+            {
+                log.LogWarning("knowledge read: dropped an answer that names the store \"{Theirs}\"; this help desk reads \"{Ours}\" (restart it after changing the store's slug)", res.Store, store.Slug);
+                return new KnowledgeAnswer(KnowledgeDesk.NotOurStore, [], cost);
+            }
+            List<PassageView> passages = res.Kind == KnowledgeReadKind.Passages
+                ? [.. res.Passages!.Select(p => KnowledgeDesk.NewPassage(p.Ref, res.Document, p.Path, p.Key, p.Text))]
+                : [];
+            return new KnowledgeAnswer(KnowledgeDesk.ForModel(res), passages, cost);
+        }
+        catch (PlexonToolException e)
+        {
+            return KnowledgeAnswer.Sentence(string.IsNullOrWhiteSpace(e.Message) ? KnowledgeDesk.ToolUnavailable : e.Message);
         }
     }
 

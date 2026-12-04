@@ -46,6 +46,28 @@ internal static class TestRoles
     public const string EarlierWeb =
         "Earlier replies in this conversation may have come from a web search that this history does not show. They stand: do not say they came from memory or went unchecked. When the customer asks you to check one, search again.";
 
+    /// <summary>The knowledge lines, written out as the role carries them for the store "Harbour Kayaks handbook".</summary>
+    public const string KnowledgeLines =
+        "Beside the shop facts you may also use the shop's stored documents, \"Harbour Kayaks handbook\". The shop facts come first.\n" +
+        "For any question the shop facts do not answer, search the documents with the plexon_knowledge_search tool before you answer or say you do not know. Write query as a standalone phrase in the language the documents are written in, and put other wordings in queries.\n" +
+        "When a result is cut short or you need the text around it, read around it with the plexon_knowledge_read tool and the result's ref.\n" +
+        "When an answer comes from the documents, say which document.";
+
+    public const string KnowledgeEnd = "When the documents do not answer the question either, say so and suggest calling the shop.";
+
+    /// <summary>A turn with the food lookup and the knowledge pair.</summary>
+    public const string Knowledge = Todays + "\n" + KnowledgeLines + "\n" + KnowledgeEnd;
+
+    /// <summary>A turn with all five tools.</summary>
+    public const string KnowledgeWeb = ShopCommon + "\n" +
+        "Answer questions about the shop from the shop facts first.\n" +
+        "For a question about calories or nutrition, look the food up with the plexon_nutrition tool, and say that the figures are for a typical item, not the shop's own recipe.\n" +
+        "When the customer sends a picture of food, name each food you can see in it with your estimate of its weight in grams, look those up with the plexon_nutrition tool, and say that weights read from a photo are estimates.\n" +
+        Picture + "\n" +
+        KnowledgeLines + "\n" +
+        "When neither the shop facts nor the documents answer a question, say so, then search the web with the plexon_web_search tool. When the customer sends links, read them with the plexon_read_url tool, all of them in one call.\n" +
+        "Say where each answer came from: the shop facts, or the page you found it on.";
+
     /// <summary>The words of the lines the roles carried while a call with no tools was not told so by the server. None may come back.</summary>
     public static readonly string[] LineAboutWhatItCannotDo = ["no tools", "cannot search", "Never write a tool call", "switch on", "Earlier replies"];
 }

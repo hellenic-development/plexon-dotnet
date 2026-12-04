@@ -193,6 +193,73 @@ public static class ErrorKey
 
     /// <summary>The server is updating.</summary>
     public const string ServerRestarting = "server_restarting";
+
+    // The keys of the knowledge store routes and the import from OpenAI.
+
+    /// <summary>
+    /// A store id that is not one of your company's stores. Another company's store reads the same.
+    /// </summary>
+    public const string KnowledgeStoreNotFound = "knowledge_store_not_found";
+
+    /// <summary>A document id that is not in the store.</summary>
+    public const string KnowledgeDocumentNotFound = "knowledge_document_not_found";
+
+    /// <summary>A slug or an alias that another store of your company already uses.</summary>
+    public const string KnowledgeSlugTaken = "knowledge_slug_taken";
+
+    /// <summary>
+    /// A file over one of the limits. <see cref="PlexonException.LimitName"/> names which:
+    /// <c>bytes</c> is the size of the file itself and leaves nothing in the store; any other name
+    /// is a limit of the reader, and <see cref="PlexonException.DocumentId"/> is then the failed
+    /// document it left.
+    /// </summary>
+    public const string KnowledgeFileTooLarge = "knowledge_file_too_large";
+
+    /// <summary>
+    /// An upload when your company's storage is full. An import does not answer it: the limit ends
+    /// the run with <see cref="OpenAiImportResult.Done"/> false and the reason as the last of its
+    /// <see cref="OpenAiImportResult.Failed"/> entries.
+    /// </summary>
+    public const string KnowledgeQuotaExceeded = "knowledge_quota_exceeded";
+
+    /// <summary>
+    /// An upload this store cannot take: put it in another store. An import stops the same way as
+    /// for the storage, with no exception.
+    /// </summary>
+    public const string KnowledgeStoreTooLarge = "knowledge_store_too_large";
+
+    /// <summary>A file the server cannot place by its extension, its media type or its content.</summary>
+    public const string KnowledgeFormatUnsupported = "knowledge_format_unsupported";
+
+    /// <summary>
+    /// A file the reader failed on. It leaves a failed document, named by
+    /// <see cref="PlexonException.DocumentId"/>.
+    /// </summary>
+    public const string KnowledgeFileUnreadable = "knowledge_file_unreadable";
+
+    /// <summary>Text that is not UTF-8 when no encoding was named. Send the file again with its encoding.</summary>
+    public const string KnowledgeFileNotUtf8 = "knowledge_file_not_utf8";
+
+    /// <summary>A PDF whose pages are images, with no text to read.</summary>
+    public const string KnowledgeFileScanned = "knowledge_file_scanned";
+
+    /// <summary>An upload whose body stopped arriving. Send it again.</summary>
+    public const string KnowledgeUploadTimeout = "knowledge_upload_timeout";
+
+    /// <summary>The server is reading other documents. Try again in a minute.</summary>
+    public const string KnowledgeBusy = "knowledge_busy";
+
+    /// <summary>The server has no knowledge stores. Trying again does not help.</summary>
+    public const string KnowledgeUnavailable = "knowledge_unavailable";
+
+    /// <summary>An import whose OpenAI key OpenAI refused.</summary>
+    public const string OpenAiKeyRefused = "openai_key_refused";
+
+    /// <summary>A vector store id OpenAI does not know for that key.</summary>
+    public const string OpenAiVectorStoreNotFound = "openai_vector_store_not_found";
+
+    /// <summary>OpenAI could not be reached. Try again.</summary>
+    public const string OpenAiUnreachable = "openai_unreachable";
 }
 
 /// <summary>
@@ -231,6 +298,27 @@ public class PlexonException : Exception
     {
         Status = status;
         Key = key ?? "";
+    }
+
+    /// <summary>
+    /// Makes an error with every member of <paramref name="other"/>: what a typed refusal of this
+    /// library, such as <see cref="PlexonKnowledgeScannedException"/>, is made from. A member added
+    /// to this class must be copied here too; a test fails when it is not.
+    /// </summary>
+    private protected PlexonException(PlexonException other)
+        : this(other.Status, other.Key, other.Message)
+    {
+        RetryAfter = other.RetryAfter;
+        ResetsAt = other.ResetsAt;
+        Window = other.Window;
+        Limit = other.Limit;
+        Count = other.Count;
+        CompanyLimit = other.CompanyLimit;
+        Uncounted = other.Uncounted;
+        RpcCode = other.RpcCode;
+        InStream = other.InStream;
+        DocumentId = other.DocumentId;
+        LimitName = other.LimitName;
     }
 
     /// <summary>
@@ -283,6 +371,21 @@ public class PlexonException : Exception
     /// still have been charged.
     /// </summary>
     public bool InStream { get; init; }
+
+    /// <summary>
+    /// Comes with a refusal of a knowledge upload that left a failed document in the store: its id.
+    /// It counts against your company's storage until a file with the same path and name replaces
+    /// it, or <see cref="PlexonClient.DeleteKnowledgeDocumentAsync"/> deletes it by this id. Empty
+    /// otherwise.
+    /// </summary>
+    public string DocumentId { get; init; } = "";
+
+    /// <summary>
+    /// Comes with <see cref="ErrorKey.KnowledgeFileTooLarge"/> and names the limit the file is over,
+    /// such as <c>bytes</c> or <c>archive_bytes</c>. It is a word, kept apart from
+    /// <see cref="Limit"/>, which is a number. Empty otherwise.
+    /// </summary>
+    public string LimitName { get; init; } = "";
 
     /// <summary>
     /// A one line summary such as <c>plexon: credits_exhausted (402): ...</c>, for logs.
@@ -338,7 +441,8 @@ public class PlexonException : Exception
                     or ErrorKey.SummarizerFailed or ErrorKey.InternalError or ErrorKey.InternalErrorSpaced
                     or ErrorKey.GenerationFailed or ErrorKey.ImageFailed or ErrorKey.ImageBusy or ErrorKey.VideoFailed
                     or ErrorKey.VideoBusy or ErrorKey.MusicFailed or ErrorKey.TtsFailed or ErrorKey.TranscribeFailed
-                    or ErrorKey.CreditsUnavailable => true,
+                    or ErrorKey.CreditsUnavailable or ErrorKey.KnowledgeBusy or ErrorKey.KnowledgeUploadTimeout
+                    or ErrorKey.OpenAiUnreachable => true,
                 _ => false,
             };
         }
@@ -676,6 +780,11 @@ internal static class PlexonErrors
         // CompanyLimit is a word where Limit, on the same body, is a number.
         public string CompanyLimit = "";
 
+        // DocumentId and LimitName come on a knowledge upload's refusal. LimitName is a word too, a
+        // field apart from Limit.
+        public string DocumentId = "";
+        public string LimitName = "";
+
         /// <summary>Makes the exception, with this body's own fields beside the given ones.</summary>
         public PlexonException Build(int status, string key, string message, TimeSpan retryAfter, int rpcCode, bool inStream) => new(status, key, message)
         {
@@ -689,6 +798,8 @@ internal static class PlexonErrors
             Count = Count,
             Uncounted = Uncounted,
             CompanyLimit = CompanyLimit,
+            DocumentId = DocumentId,
+            LimitName = LimitName,
         };
     }
 
@@ -747,6 +858,12 @@ internal static class PlexonErrors
                         break;
                     case "company_limit":
                         body.CompanyLimit = Str(v, body.CompanyLimit);
+                        break;
+                    case "document_id":
+                        body.DocumentId = Str(v, body.DocumentId);
+                        break;
+                    case "limit_name":
+                        body.LimitName = Str(v, body.LimitName);
                         break;
                 }
             }

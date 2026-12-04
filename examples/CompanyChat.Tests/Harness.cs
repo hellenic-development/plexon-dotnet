@@ -23,13 +23,34 @@ internal sealed class TestShop : IDisposable
 
     private readonly Factory _factory;
 
-    public TestShop(bool web, PictureFetcher? fetch = null, FakePlexon? fake = null)
+    /// <param name="web">The <c>--web</c> flag.</param>
+    /// <param name="fetch">The picture download, the program's own when null.</param>
+    /// <param name="fake">The fake Plexon, a new one when null.</param>
+    /// <param name="store">
+    /// The store <c>--knowledge</c> names, by its id, null for none. The fake then lists it as the
+    /// company's one store, so the program finds it at startup the way it finds a real one.
+    /// </param>
+    public TestShop(bool web, PictureFetcher? fetch = null, FakePlexon? fake = null, DeskStore? store = null)
     {
         Fake = fake ?? new FakePlexon();
-        _factory = new Factory(Fake, web, fetch);
+        if (store is not null)
+        {
+            Fake.On("GET /auth/company/payg/knowledge/stores", FakePlexon.Json(200, JsonSerializer.Serialize(new
+            {
+                stores = new[] { new { id = store.Id, slug = store.Slug, name = store.Name, aliases = Array.Empty<string>() } },
+                used_bytes = 0,
+                cap_bytes = 1 << 30,
+            })));
+        }
+        _factory = new Factory(Fake, web, store?.Id ?? "", fetch, _log);
     }
 
+    private readonly LogSink _log = new();
+
     public FakePlexon Fake { get; }
+
+    /// <summary>Every line the server logged at warning or above, one per line, the twin of the Go tests' captureLog.</summary>
+    public string Logged => _log.Text;
 
     /// <summary>A browser: a client with a cookie jar of its own.</summary>
     public Visitor NewVisitor() => new(_factory.CreateClient());
@@ -55,22 +76,25 @@ internal sealed class TestShop : IDisposable
         Fake.Dispose();
     }
 
-    private sealed class Factory(FakePlexon fake, bool web, PictureFetcher? fetch) : WebApplicationFactory<Program>
+    private sealed class Factory(FakePlexon fake, bool web, string knowledge, PictureFetcher? fetch, LogSink log) : WebApplicationFactory<Program>
     {
         protected override IHost CreateHost(IHostBuilder builder)
         {
-            // The host's settings reach Main as its command line, the way a person types them.
+            // The host's settings reach Main as its command line, the way a person types them. The
+            // knowledge flag is always given, empty for none, so a PLEXON_KNOWLEDGE_STORE set on the
+            // machine that runs the tests never reaches them.
             builder.ConfigureHostConfiguration(c => c.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["key"] = TestKey,
                 ["web"] = web ? "true" : "false",
+                ["knowledge"] = knowledge,
             }));
             return base.CreateHost(builder);
         }
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.ConfigureLogging(l => l.SetMinimumLevel(LogLevel.Warning));
+            builder.ConfigureLogging(l => l.SetMinimumLevel(LogLevel.Warning).AddProvider(log));
             builder.ConfigureTestServices(s =>
             {
                 s.AddSingleton(fake.NewClient(TestKey));
@@ -79,6 +103,46 @@ internal sealed class TestShop : IDisposable
                     s.AddSingleton(fetch);
                 }
             });
+        }
+    }
+
+    /// <summary>Keeps the lines the server logs, for a test to read.</summary>
+    private sealed class LogSink : ILoggerProvider, ILogger
+    {
+        private readonly Lock _mu = new();
+        private readonly StringBuilder _text = new();
+
+        public string Text
+        {
+            get
+            {
+                lock (_mu)
+                {
+                    return _text.ToString();
+                }
+            }
+        }
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (!IsEnabled(logLevel))
+            {
+                return;
+            }
+            lock (_mu)
+            {
+                _text.AppendLine(formatter(state, exception));
+            }
+        }
+
+        public void Dispose()
+        {
         }
     }
 }
@@ -300,6 +364,7 @@ internal static class Wire
             "results" => "results:" + (ev.Sources?.Count ?? 0).ToString(CultureInfo.InvariantCulture),
             "cite" => "cite:" + ev.N.ToString(CultureInfo.InvariantCulture) + (ev.Source is null ? "" : "+source"),
             "error" => "error:" + ev.Text,
+            "passages" => "passages:" + ev.Store + ":" + (ev.Passages?.Count ?? 0).ToString(CultureInfo.InvariantCulture),
             _ => ev.Type,
         }));
 

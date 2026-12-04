@@ -77,6 +77,21 @@ namespace Plexon;
 [JsonSerializable(typeof(SpeechUsage))]
 [JsonSerializable(typeof(VoicesWire))]
 [JsonSerializable(typeof(Transcript))]
+// Knowledge
+[JsonSerializable(typeof(KnowledgeStore))]
+[JsonSerializable(typeof(Knowledge))]
+[JsonSerializable(typeof(KnowledgeDocument))]
+[JsonSerializable(typeof(KnowledgeStoreDetail))]
+[JsonSerializable(typeof(OpenAiImportFailure))]
+[JsonSerializable(typeof(OpenAiImportResult))]
+[JsonSerializable(typeof(KnowledgeMetered))]
+[JsonSerializable(typeof(KnowledgeHit))]
+[JsonSerializable(typeof(KnowledgeSearchResult))]
+[JsonSerializable(typeof(KnowledgePassage))]
+[JsonSerializable(typeof(KnowledgeOutlineEntry))]
+[JsonSerializable(typeof(KnowledgeDocumentEntry))]
+[JsonSerializable(typeof(KnowledgeStoreEntry))]
+[JsonSerializable(typeof(KnowledgeReadResult))]
 // Raw JSON
 [JsonSerializable(typeof(JsonElement))]
 internal sealed partial class PlexonJsonContext : JsonSerializerContext

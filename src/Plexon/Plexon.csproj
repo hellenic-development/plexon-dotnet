@@ -10,13 +10,13 @@
     <PackageId>Plexon</PackageId>
     <Version>0.0.1</Version>
     <Authors>Hellenic Development</Authors>
-    <Description>A client for the Plexon API, every route a key can call: chat with tools, web search or a JSON schema answer, pictures, clips, songs, speech, transcription, the hosted tools, balances, and the company's pool, accounts, top ups, ledgers and desktop access.</Description>
+    <Description>A client for the Plexon API, every route a key can call: chat with tools, web search or a JSON schema answer, pictures, clips, songs, speech, transcription, the hosted tools, the company's knowledge stores and the two tools that search them, balances, and the company's pool, accounts, top ups, ledgers and desktop access.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://plexon.ai/api/</PackageProjectUrl>
     <RepositoryUrl>https://github.com/hellenic-development/plexon-dotnet</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>plexon;ai;llm;chat;sse;api-client</PackageTags>
+    <PackageTags>plexon;ai;llm;chat;sse;api-client;knowledge;rag</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>

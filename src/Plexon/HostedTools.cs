@@ -226,12 +226,15 @@ public sealed partial class Account
     /// for as long as the server says it may (an hour), so calling this before every chat turn is
     /// one request an hour. Listing is free.
     /// <para>
-    /// Among them: <c>plexon_nutrition</c>, a food lookup; two that reach the public web,
+    /// Among them: <c>plexon_nutrition</c>, a food lookup, and the 16 <c>medical_*</c> tools of
+    /// Medical Reference, each charged for every call it served; two that reach the public web,
     /// <c>plexon_web_search</c> and <c>plexon_read_url</c>: a search is charged when it returns
-    /// results, a read for each page it returns (<see cref="CallHostedToolAsync"/> says what); and
+    /// results, a read for each page it returns (<see cref="CallHostedToolAsync"/> says what);
     /// <c>plexon_ocr</c>, which reads the text of a document or a picture and is charged for each
-    /// page it read (<see cref="OcrAsync"/> calls it with a file of yours). Offer only the ones you
-    /// want the model to use.
+    /// page it read (<see cref="OcrAsync"/> calls it with a file of yours); and
+    /// <c>plexon_knowledge_search</c> and <c>plexon_knowledge_read</c>, which read your company's
+    /// knowledge stores (<see cref="KnowledgeSearchAsync"/> and <see cref="KnowledgeReadAsync"/>
+    /// call them). Offer only the ones you want the model to use.
     /// </para>
     /// <para>
     /// The request that fills the list is a POST, so with a handle nobody has used it creates that
@@ -256,7 +259,12 @@ public sealed partial class Account
     /// <summary>
     /// Runs a hosted tool.
     /// <para>
-    /// The nutrition tool is free. A search that returned results costs 0.12 credits. A read costs
+    /// <c>plexon_nutrition</c> and each <c>medical_*</c> tool of Medical Reference cost 0.1 credit
+    /// for each call it served, a lookup that found nothing included. A call the tool turned away
+    /// with a sentence, a source that was busy and a fault on the server cost nothing.
+    /// </para>
+    /// <para>
+    /// A search of the web that returned results costs 0.12 credits. A read costs
     /// 0.12 credits for each page it returned. An empty search, a page that could not be read, and a
     /// call Plexon refused or could not run cost nothing. Two calls are charged though they may not
     /// help: a search that found only weak matches comes back with a note that says so, and a page
@@ -270,12 +278,18 @@ public sealed partial class Account
     /// <see cref="OcrAsync"/> says the rest and takes a file's bytes for you.
     /// </para>
     /// <para>
-    /// The answer does not carry the cost: it is one row of the account's history, with the task
-    /// <c>web_search</c>, <c>read_url</c> or <c>ocr</c>, which
-    /// <see cref="PlexonClient.GetAccountHistoryAsync"/> reads.
+    /// The two knowledge tools cost 0.1 credit for each answer they served;
+    /// <see cref="KnowledgeSearchAsync"/> says the rest.
     /// </para>
     /// <para>
-    /// A call of a web tool can be refused before it runs, as a <see cref="PlexonException"/> with
+    /// Each charge is one row of the account's history, with the task <c>nutrition</c>,
+    /// <c>medical</c>, <c>web_search</c>, <c>read_url</c>, <c>ocr</c> or <c>knowledge</c>, which
+    /// <see cref="PlexonClient.GetAccountHistoryAsync"/> reads. The answer does not carry the cost,
+    /// except for the two knowledge tools: theirs says its fee in <c>metered</c>
+    /// (<see cref="KnowledgeMetered"/>).
+    /// </para>
+    /// <para>
+    /// A call of a charged tool can be refused before it runs, as a <see cref="PlexonException"/> with
     /// the key <see cref="ErrorKey.FeatureNotIncluded"/> (403), <see cref="ErrorKey.CreditsExhausted"/>
     /// (402), <see cref="ErrorKey.CreditsInUse"/> (429), <see cref="ErrorKey.CreditsUnavailable"/>
     /// (503) or <see cref="ErrorKey.RateLimited"/> (429). Nothing is charged then. A tool that failed
@@ -350,9 +364,9 @@ public sealed partial class Account
     }
 
     /// <summary>
-    /// Makes one call to the hosted tools route. The route never streams. A <c>tools/list</c> and a
-    /// nutrition call are free; a call of a web tool may be charged, and its charge is a row of the
-    /// account's history, not part of the answer.
+    /// Makes one call to the hosted tools route. The route never streams. A <c>tools/list</c> is
+    /// free; a <c>tools/call</c> may be charged. The charge is a row of the account's history, and
+    /// only the two knowledge tools also name it in the answer.
     /// </summary>
     private async Task<T> RpcAsync<T>(string method, string? tool, JsonElement? arguments, JsonTypeInfo<T> resultType, CancellationToken cancellationToken)
     {

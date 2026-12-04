@@ -1,0 +1,82 @@
+name: Publish to NuGet
+
+# Publishes the Plexon package to nuget.org when a version tag is pushed.
+#
+# To release: set <Version> in src/Plexon/Plexon.csproj, commit and push, then
+# push a tag with the same number and a leading v (v0.0.1). The tag must equal
+# the project's version, or the run stops before anything is built. The same
+# build and tests as CI run first.
+#
+# Every release needs a new number. nuget.org never replaces a published
+# version (it can only be unlisted), so moving an old tag to a new commit
+# publishes nothing: the run stops and says the version is already there.
+#
+# It needs one repository secret: NUGET_API_KEY, a nuget.org key that may push
+# the Plexon package.
+
+on:
+  push:
+    tags: ['v*.*.*']
+  # To run a tag again after a failed push: Actions, Run workflow, and pick the
+  # tag as the ref. A run on a branch stops at the first step.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-nuget
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the package version
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::Run this workflow on a version tag such as v0.0.1, not on a branch."
+            exit 1
+          fi
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/Plexon/Plexon.csproj | head -n 1)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ -z "$version" ] || [ "$version" != "$tag" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match <Version>$version</Version> in src/Plexon/Plexon.csproj."
+            exit 1
+          fi
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+      # A green run that published nothing would hide a moved tag, so this is
+      # an error and not a skip. The address wants the id and the version in
+      # lower case.
+      - name: Version is not on nuget.org yet
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.nuget.org/v3-flatcontainer/plexon/${PACKAGE_VERSION,,}/plexon.nuspec")
+          if [ "$code" = "200" ]; then
+            echo "::error::Plexon ${PACKAGE_VERSION} is already on nuget.org, and a published version cannot be replaced. Raise <Version> in src/Plexon/Plexon.csproj and push a tag with the new number."
+            exit 1
+          fi
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Restore
+        run: dotnet restore
+      - name: Build
+        run: dotnet build -c Release -warnaserror --no-restore
+      - name: Test
+        run: dotnet test -c Release --no-build
+      - name: Pack
+        run: dotnet pack src/Plexon -c Release --no-build -o out
+      # --skip-duplicate covers the few minutes before nuget.org lists a
+      # version that was just pushed, when the check above still passes.
+      - name: Push to nuget.org
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [ -z "$NUGET_API_KEY" ]; then
+            echo "::error::The repository secret NUGET_API_KEY is not set."
+            exit 1
+          fi
+          dotnet nuget push "out/Plexon.${PACKAGE_VERSION}.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate

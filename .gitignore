@@ -4,6 +4,7 @@
 
 # Notes with a real key, for the checkout they are in. Never committed.
 *.local.txt
+NUGET.md
 
 # Build and test output
 bin/

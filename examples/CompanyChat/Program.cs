@@ -6,7 +6,8 @@
 //
 //     dotnet run --project examples/CompanyChat -- --key plx_c_...
 //
-// Then open http://localhost:8090. Run it with --help for the other flags.
+// Then open http://localhost:8090. Run it with --help for the other flags, such as --web and
+// --knowledge.
 
 using CompanyChat;
 using Plexon;
@@ -30,17 +31,33 @@ builder.WebHost.UseUrls(Settings.ListenUrl(settings.Addr));
 builder.WebHost.ConfigureKestrel(k => k.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(10));
 builder.Services.AddSingleton(client);
 builder.Services.AddSingleton<PictureFetcher>(Pictures.FetchPublicPictureAsync);
-builder.Services.AddSingleton(sp => new Shop(
-    sp.GetRequiredService<PlexonClient>(),
-    settings.Web,
-    sp.GetRequiredService<PictureFetcher>(),
-    sp.GetRequiredService<ILogger<Shop>>()));
 
 var app = builder.Build();
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.Services.GetRequiredService<Shop>().Map(app);
+
+// The client from the services, not the one above: a test host puts a client of its own there.
+var plexon = app.Services.GetRequiredService<PlexonClient>();
+// --knowledge names one store of the company. It is found once, here, before the server listens,
+// and a value that names none ends the program.
+DeskStore? store = null;
+if (settings.Knowledge.Trim() is { Length: > 0 } knowledge)
+{
+    (store, var error) = await KnowledgeDesk.FindStoreAsync(plexon, knowledge);
+    if (store is null)
+    {
+        Console.Error.WriteLine(error);
+        return 1;
+    }
+    app.Logger.LogInformation("Reading the knowledge store \"{Name}\" ({Slug})", store.Name, store.Slug);
+}
+new Shop(
+    plexon,
+    settings.Web,
+    store,
+    app.Services.GetRequiredService<PictureFetcher>(),
+    app.Services.GetRequiredService<ILogger<Shop>>()).Map(app);
 
 app.Logger.LogInformation("Crumb & Kettle help desk on http://{Addr}", settings.Addr);
-app.Run();
+await app.RunAsync();
 return 0;
