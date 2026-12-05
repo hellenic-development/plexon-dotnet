@@ -456,6 +456,20 @@ internal static class ReadmeSamples
             Console.WriteLine(p.Text);
         }
     }
+
+    // Passages with the question.
+    private static async Task KnowledgeWithTheQuestion(Account account, Conversation conversation, CancellationToken ct)
+    {
+        var resp = await account.ChatAsync(new ChatRequest
+        {
+            Messages = conversation.GetMessages(),
+            Knowledge = new KnowledgeAsk { Stores = ["kayak-club"] },
+        }, ct);
+        foreach (var p in resp.Knowledge?.Passages ?? [])
+        {
+            Console.WriteLine($"{p.Store} {p.Document} {string.Join(" > ", p.Path)}");
+        }
+    }
 }
 
 /// <summary>

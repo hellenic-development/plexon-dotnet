@@ -505,6 +505,16 @@ public sealed class ChatRequest
     /// </summary>
     public WebTools? WebTools { get; set; }
 
+    /// <summary>
+    /// Searches your company's knowledge stores for the question and hands the passages to the model
+    /// with it, for 0.1 credit once per question. Null asks for nothing; an empty
+    /// <see cref="KnowledgeAsk"/> searches every store of your company. See <see cref="KnowledgeAsk"/>.
+    /// A repair request (<see cref="PlexonSchemaMismatchException.BuildRepairRequest"/>) carries no
+    /// Knowledge; set it again, with <see cref="KnowledgeAsk.Query"/>, if the repair needs the passages;
+    /// that call pays the fee again.
+    /// </summary>
+    public KnowledgeAsk? Knowledge { get; set; }
+
     /// <summary><c>concise</c> or <c>detailed</c>.</summary>
     public string? ResponseStyle { get; set; }
 
@@ -542,6 +552,7 @@ public sealed class ChatRequest
         Tools = Tools,
         ToolChoice = ToolChoice,
         WebTools = WebTools,
+        Knowledge = Knowledge,
         ResponseStyle = ResponseStyle,
         InputModality = InputModality,
         Examples = Examples,
@@ -592,6 +603,7 @@ public sealed class ChatRequest
             InputModality = NullIfEmpty(InputModality),
             Examples = Examples is { Count: > 0 } ? Examples : null,
             WebTools = WebTools is { Asks: true } ? WebTools : null,
+            Knowledge = Knowledge?.ToWire(),
             ResponseFormat = ResponseFormat?.ToWire(),
         };
     }
@@ -669,6 +681,13 @@ public sealed record ChatResponse
     /// </summary>
     [JsonPropertyName("web")]
     public WebUsage? Web { get; init; }
+
+    /// <summary>
+    /// What a call with <see cref="ChatRequest.Knowledge"/> found and handed to the model. Null on a
+    /// call that did not ask.
+    /// </summary>
+    [JsonPropertyName("knowledge")]
+    public KnowledgeUsage? Knowledge { get; init; }
 
     /// <summary>
     /// The marketplaces the turn was served with, from the X-Plexon-Marketplaces header: null when
@@ -846,6 +865,12 @@ internal sealed class ChatWire
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WebTools? WebTools { get; init; }
 
+    // knowledge follows web_tools: the Go library sends the same order.
+    [JsonPropertyName("knowledge")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public KnowledgeAskWire? Knowledge { get; init; }
+
+    // response_format stays the last key.
     [JsonPropertyName("response_format")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ResponseFormatWire? ResponseFormat { get; init; }

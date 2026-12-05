@@ -94,9 +94,29 @@ public class HostedToolsTests
                 Assert.True(JsonEqual(chat.GetProperty("inputSchema"), want[i].GetProperty("inputSchema")),
                     $"{tl.Name} in the chat shape: {chat}");
             }
-            Assert.Equal(["plexon_nutrition", "plexon_read_url", "plexon_web_search"], names);
+            Assert.Equal(want.EnumerateArray().Select(w => w.GetProperty("name").GetString()!), names);
+            foreach (var w in new[] { "plexon_nutrition", "plexon_read_url", "plexon_web_search" })
+            {
+                Assert.Contains(w, names);
+            }
+            CheckKnowledgeTool(tools, Account.KnowledgeSearchTool, ["max_results", "queries", "query", "stores"], ["query"]);
+            CheckKnowledgeTool(tools, Account.KnowledgeReadTool, ["after", "before", "document", "max_chars", "page", "ref", "store"], []);
         }
         Assert.Single(fs.Requests);
+    }
+
+    /// <summary>
+    /// Fails unless the list holds the named tool with exactly these arguments, of which exactly
+    /// these are required. The list is the server's own file, so a renamed tool or argument turns
+    /// this red.
+    /// </summary>
+    private static void CheckKnowledgeTool(IReadOnlyList<HostedTool> tools, string name, string[] args, string[] required)
+    {
+        var tool = Assert.Single(tools, t => t.Name == name);
+        var schema = Json(PlexonJson.ToText(tool.ToTool(), PlexonJsonContext.Default.Tool)).GetProperty("inputSchema");
+        Assert.Equal(args, schema.GetProperty("properties").EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        var got = schema.TryGetProperty("required", out var r) ? r.EnumerateArray().Select(e => e.GetString()!).ToArray() : [];
+        Assert.Equal(required, got);
     }
 
     // Go's TestCallHostedWebTools.

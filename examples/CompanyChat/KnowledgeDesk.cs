@@ -218,6 +218,26 @@ internal static class KnowledgeDesk
     }
 
     /// <summary>
+    /// Words for the page what the knowledge field of a call did, as <see cref="Step"/> words a call
+    /// of a knowledge tool: the passages Plexon handed the model with the question, none, or a search
+    /// that could not run. The page lists no passage for it: the field's answer names passages and
+    /// holds none of their text. A message with nothing to search for (no_query) gets no line, an
+    /// empty string: no store failed, and the turn never asks on one today.
+    /// </summary>
+    public static string InCallStep(KnowledgeUsage k, string store)
+    {
+        store = WebPages.Clip(store, 60);
+        return k switch
+        {
+            { Reason: KnowledgeReason.NoQuery } => "",
+            { Served: false } => store + " could not be searched",
+            { Passages.Count: 0 } => "Found no passage in " + store + " for the question",
+            { Passages.Count: 1 } => "Read 1 passage from " + store,
+            _ => string.Create(CultureInfo.InvariantCulture, $"Read {k.Passages.Count} passages from {store}"),
+        };
+    }
+
+    /// <summary>
     /// A passage as the page lists it. The text is the company's own documents and is clipped: the
     /// list shows a taste of each passage, and the model read the whole of it.
     /// </summary>

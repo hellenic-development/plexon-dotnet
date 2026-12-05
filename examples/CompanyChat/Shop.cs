@@ -30,10 +30,35 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
     /// <summary>
     /// How many times one turn may go back to the model with tool results. Each round is a charged
     /// call to the model, and a search or a page read is charged too. A searched answer is typically
-    /// a search, a read of one to three of its pages, then the answer. The last round holds:
-    /// measured with one round, 4 of 4 turns answered from what the search had found.
+    /// a search, a read of one to three of its pages, then the answer. The round after the last of
+    /// them keeps the tools in the request and sends tool_choice none, so the model answers in words.
     /// </summary>
     public const int MaxToolRounds = 3;
+
+    /// <summary>
+    /// Added as the final line of the last tool result before the last round, the one that sends
+    /// tool_choice none.
+    /// <para>
+    /// It rides a tool result, not a message of its own, and the last round keeps the turn's role
+    /// and tools. That keeps part of the opening in the prompt cache, not all of it: the model's
+    /// host leaves the tools out of a call under tool_choice none, so less is read from cache than
+    /// in the round before, but far more than with a changed role and no tools (the README has the
+    /// measurement). none stays because it is the one setting under which the last call cannot be
+    /// another tool call the server would have to refuse. A user message added after a tool cycle
+    /// is a new question to Plexon: it would charge the knowledge fee again and move the passages off the
+    /// customer's question, so the opening breaks from the question on. The last tool result is new
+    /// text in that request anyway.
+    /// </para>
+    /// </summary>
+    internal const string LastRoundNote = "No more lookups on this turn: answer from what you already have.";
+
+    /// <summary>Answers <paramref name="m"/> with <see cref="LastRoundNote"/> as the final line of its content.</summary>
+    internal static Message WithLastRoundNote(Message m) => m.Content switch
+    {
+        { Parts: { Count: > 0 } parts } => m with { Content = Content.FromParts([.. parts, ContentPart.TextPart("\n" + LastRoundNote)]) },
+        { Text: "" } => m with { Content = LastRoundNote },
+        var c => m with { Content = c.Text + "\n" + LastRoundNote },
+    };
 
     private const string NotAvailable = KnowledgeDesk.ToolUnavailable;
     private const string WaitForTheAnswer = "Wait for the answer to finish first.";
@@ -377,8 +402,8 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
         // cached prompt, and one that switches back and forth pays for the whole prompt at each
         // switch.
         IReadOnlyList<Tool> tools = webTools is null ? await HostedToolsAsync(acct, ct) : [];
-        // The role follows what each call holds: the last round of the tool loop offers no tools,
-        // keeps the turn's role and is told to answer.
+        // The role follows what the turn holds, and every round of the turn sends the same role and
+        // the same tools, the last round of the tool loop too.
         var shape = new Scope
         {
             Web = webTools,
@@ -389,6 +414,19 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
             SearchedBefore = sess.Searched,
         };
         bool Offered(string name) => tools.Any(t => t.Name == name);
+        // A turn that holds the knowledge tools also asks for passages in the call (Knowledge), on
+        // every call of the turn: Plexon searches the store for the question and hands the passages
+        // to the model with it. Measured on 50 questions, the field beside the two tools answered as
+        // many right as the tools alone (48) in two thirds of the time (mean 5.4 s against 7.9 s):
+        // the model answers at once when the passages hold the answer, and searches in its own words
+        // when they do not. Alone, without the tools, it answered 34, missing questions worded far
+        // from the documents.
+        //
+        // It costs 0.1 credit once per question, inside the question call's metered frame; a tool
+        // round searches again for free. A one-call web turn holds no tools, so it never asks:
+        // Plexon refuses the field beside web tools. A picture sent with no words has nothing to
+        // search for, so its turn does not ask either.
+        var ask = shape.HasKnowledge && store is not null && text != "" ? new KnowledgeAsk { Stores = [store.Id] } : null;
 
         var shown = new StringBuilder(); // every piece of text the customer has seen
         var tokens = 0;
@@ -423,8 +461,10 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
         }
 
         // One turn may take several calls. When the model asks for a tool, this server runs it and
-        // calls again with the result, until the model answers in words. The last round offers no
-        // tools, so it must.
+        // calls again with the result, until the model answers in words. The last round sends the
+        // same role and tools as the others, with tool_choice none, and the last tool result before
+        // it ends in LastRoundNote: the model is told to answer and may not call a tool.
+        var role = Roles.ShopRole(shape);
         for (var round = 0; ; round++)
         {
             var msgs = sess.Conv.GetMessages();
@@ -432,17 +472,19 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
             {
                 msgs = TextOnly(msgs);
             }
-            shape = shape with { LastRound = shape.Tools && round >= MaxToolRounds };
+            var lastRound = tools.Count > 0 && round >= MaxToolRounds;
             var req = new ChatRequest
             {
                 Messages = msgs,
-                Persona = Roles.ShopRole(shape),
+                Persona = role,
                 Instructions = Roles.ShopFacts,
                 SmallPrompt = true,
                 SessionId = sess.Handle,
                 SystemInfo = new SystemInfo { DateTime = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) },
                 WebTools = webTools,
-                Tools = round < MaxToolRounds && tools.Count > 0 ? tools : null,
+                Knowledge = ask,
+                Tools = tools.Count > 0 ? tools : null,
+                ToolChoice = lastRound ? ToolChoice.None : null,
             };
             ChatResponse reply;
             try
@@ -465,6 +507,18 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
                             await SendAsync(new Event { Type = "delta", Text = piece });
                             shown.Append(piece);
                             cites.Wrote();
+                            break;
+                        case ChatEventType.Knowledge when ev.Knowledge is not null && round == 0 && store is not null:
+                            // Every call of the turn searches for the same question, so only the
+                            // question call's search is worth a line.
+                            if (!ev.Knowledge.Served && ev.Knowledge.Reason != KnowledgeReason.NoQuery)
+                            {
+                                log.LogWarning("chat for {Handle}: the store could not be searched ({Reason})", sess.Handle, ev.Knowledge.Reason);
+                            }
+                            if (KnowledgeDesk.InCallStep(ev.Knowledge, store.Name) is { Length: > 0 } line)
+                            {
+                                await SendAsync(new Event { Type = "step", Text = line });
+                            }
                             break;
                         case ChatEventType.WebTool when ev.WebTool is not null:
                             await SendAsync(new Event { Type = "step", Text = WebPages.StepSentence(ev.WebTool) });
@@ -495,6 +549,8 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
                 return;
             }
             tokens += reply.Usage?.TotalTokens ?? 0;
+            // The question call's metered frame holds the knowledge field's fee beside the model's
+            // cost, so the turn's cost counts it once.
             micro += reply.Metered?.CostMicrocredits ?? 0;
 
             if (reply.ToolCalls is not { Count: > 0 } calls)
@@ -503,7 +559,7 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
                 {
                     // Nothing to show and nothing worth keeping: an empty assistant message would
                     // confuse every later turn.
-                    await FailAsync(new InvalidOperationException("the reply was empty"));
+                    await FailAsync(new NoAnswerException("the reply was empty"));
                     return;
                 }
                 // The model's history gets the reply as plain text. The marks and sources are kept
@@ -521,8 +577,20 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
 
             if (round >= MaxToolRounds)
             {
-                // It was offered no tools this round and asked anyway.
-                await FailAsync(new InvalidOperationException("the model kept asking for tools"));
+                // It was told to answer and called a tool anyway (tool_choice none is a request the
+                // model may ignore). None of the calls runs. Words beside them are the answer, kept
+                // as a plain message: one carrying calls with no results after them would be refused
+                // on the next turn. With no words the turn fails and leaves no trace, though it paid
+                // for its rounds.
+                if (reply.Response == "")
+                {
+                    await FailAsync(new NoAnswerException("the model kept asking for tools"));
+                    return;
+                }
+                log.LogWarning("chat for {Handle}: the last round called a tool; kept its words and ran none", sess.Handle);
+                sess.Conv.Add(Message.AssistantText(reply.Response));
+                sess.KeepView(sess.Conv.Count - 1, TurnView(false));
+                await SendAsync(new Event { Type = "done", Tokens = tokens, Cost = micro / 1e6 });
                 return;
             }
 
@@ -604,6 +672,15 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
                     await SendAsync(new Event { Type = "results", Sources = found });
                 }
                 sess.Conv.Add(result);
+            }
+            if (tools.Count > 0 && round + 1 == MaxToolRounds)
+            {
+                // The next round is the last: its words ride this round's last tool result, which
+                // the history keeps as sent, so the next turn opens with the same bytes.
+                var n = sess.Conv.Count;
+                var final = sess.Conv.GetMessages()[n - 1];
+                sess.Conv.Truncate(n - 1);
+                sess.Conv.Add(WithLastRoundNote(final));
             }
         }
     }
@@ -785,8 +862,16 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
     /// </summary>
     internal static string CustomerMessage(Exception err) => err switch
     {
+        NoAnswerException => "The assistant could not answer that. Try again in a few minutes.",
         not PlexonException => "The connection was lost. Try again.",
         PlexonException { Key: ErrorKey.ContextWindowExceeded } => "This conversation has grown too long. Start a new one.",
+        // Every model was busy. A stream's frame says so with kind processing_failed, or with no
+        // kind from a server before that change; the status is the same either way.
+        PlexonException { Status: 429 } => "The assistant is busy. Try again in a moment.",
+        // The second shape is the same failure as a stream's error frame from a server that does
+        // not name its kind yet: Plexon could not get an answer out of the model this time.
+        PlexonException { Key: ErrorKey.ProcessingFailed } or PlexonException { InStream: true, Key: "", Status: 0 or >= 500 } =>
+            "The assistant could not answer that. Try again in a few minutes.",
         PlexonException { Key: ErrorKey.CreditsInUse } or PlexonException { Retryable: true } => "The assistant is busy. Try again in a moment.",
         // Out of credits, a revoked key, a disabled account: the shop's problem to fix, not the
         // customer's.
@@ -796,3 +881,10 @@ internal sealed class Shop(PlexonClient client, bool web, DeskStore? store, Pict
     /// <summary>An error as one line for the log: Plexon's summary, or the exception's message.</summary>
     private static string Describe(Exception e) => e is PlexonException pe ? pe.Summary : e.GetType().Name + ": " + e.Message;
 }
+
+/// <summary>
+/// A turn whose calls all succeeded and still ended with nothing to show: an empty reply, or a
+/// model that asked for tools after it was told to answer. The connection was fine, so the
+/// customer must not read that it was lost.
+/// </summary>
+internal sealed class NoAnswerException(string message) : Exception(message);

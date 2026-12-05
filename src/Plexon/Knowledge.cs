@@ -26,7 +26,7 @@ public static class KnowledgeSourceKind
     /// <summary>An OpenAI vector store, brought across with <see cref="PlexonClient.ImportOpenAiVectorStoreAsync"/>.</summary>
     public const string OpenAi = "openai";
 
-    /// <summary>A marketplace's documents.</summary>
+    /// <summary>Reserved. No store has this kind today.</summary>
     public const string Marketplace = "marketplace";
 }
 
@@ -186,8 +186,10 @@ public sealed record KnowledgeDocument
 
     /// <summary>
     /// Set on an upload that wrote nothing: the store already held a ready document at the same
-    /// path and name with the same bytes, the same media type and the same encoding. A file that
-    /// failed is read, and refused, again.
+    /// path and name with the same bytes, the same media type and the same encoding, read by the
+    /// server's current reader or a newer one. A document that an older version of Plexon's reader
+    /// read is read again by the same upload, which answers as any replace: the same id, this
+    /// member false. A file that failed is read, and refused, again.
     /// </summary>
     [JsonPropertyName("unchanged")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -320,7 +322,10 @@ public sealed record KnowledgeUpload
     /// reader by the extension when it knows it (.csv .docx .htm .html .json .markdown .md .pdf
     /// .text .tsv .txt .xlsx), else by <see cref="MediaType"/>, else by the content: a PDF, a Word
     /// file or a workbook is read under a name whose extension the server does not know, or with no
-    /// extension, when <see cref="MediaType"/> is empty. What it cannot place answers
+    /// extension, when <see cref="MediaType"/> is empty. One exception: a part whose
+    /// <see cref="MediaType"/> is text/plain is read as plain text unless its extension is a text
+    /// format (.md .markdown .txt .text .html .htm .csv .tsv .json), so a report.docx sent as
+    /// text/plain is read as text. What it cannot place answers
     /// <see cref="ErrorKey.KnowledgeFormatUnsupported"/>.
     /// </summary>
     public string FileName { get; init => field = value ?? ""; } = "";
@@ -352,7 +357,9 @@ public sealed record KnowledgeUpload
 /// <para>
 /// The failed document it leaves counts against your company's storage until the file is sent
 /// again under the same path and name, or <see cref="PlexonClient.DeleteKnowledgeDocumentAsync"/>
-/// deletes it by <see cref="PlexonException.DocumentId"/>.
+/// deletes it by <see cref="PlexonException.DocumentId"/>. That id is empty when the store already
+/// held a ready reading of these same bytes under the same path and name: nothing was written then,
+/// and there is nothing to delete.
 /// </para>
 /// </summary>
 public sealed class PlexonKnowledgeNotUtf8Exception : PlexonException
@@ -374,7 +381,9 @@ public sealed class PlexonKnowledgeNotUtf8Exception : PlexonException
 /// <para>
 /// The failed document it leaves counts against your company's storage until a file is sent under
 /// the same path and name, or <see cref="PlexonClient.DeleteKnowledgeDocumentAsync"/> deletes it by
-/// <see cref="PlexonException.DocumentId"/>.
+/// <see cref="PlexonException.DocumentId"/>. That id is empty when the store already held a ready
+/// reading of these same bytes under the same path and name: nothing was written then, and there is
+/// nothing to delete.
 /// </para>
 /// </summary>
 public sealed class PlexonKnowledgeScannedException : PlexonException
@@ -463,7 +472,9 @@ public sealed record OpenAiImportResult
     [JsonPropertyName("imported")]
     public int Imported { get; init; }
 
-    /// <summary>Counts the files the store already held.</summary>
+    /// <summary>
+    /// Counts the files the store already held, read by the server's current reader or a newer one.
+    /// </summary>
     [JsonPropertyName("skipped")]
     public int Skipped { get; init; }
 
@@ -536,8 +547,8 @@ public sealed partial class PlexonClient
 
     /// <summary>
     /// Creates an empty store named <paramref name="name"/> and answers it. It is free. The change
-    /// may add a slug, a description and aliases; nothing else is sent. A company has at most 1,000
-    /// stores.
+    /// may add a slug, a description and aliases; a name set in the change replaces
+    /// <paramref name="name"/>. A company has at most 1,000 stores.
     /// </summary>
     /// <param name="name">The store's name: 1 to 120 characters of plain text.</param>
     /// <param name="change">A slug, a description and aliases, or null for none.</param>
@@ -666,7 +677,9 @@ public sealed partial class PlexonClient
     /// Reads a file into a store and answers the document. It is free. A file with the same path and
     /// name as a document of the store replaces it and keeps its id. When the store already holds a
     /// ready document there with the same bytes, media type and encoding, nothing is written and the
-    /// answer has <see cref="KnowledgeDocument.Unchanged"/> set.
+    /// answer has <see cref="KnowledgeDocument.Unchanged"/> set. The one exception: after a change of
+    /// Plexon's reader, the first upload of the same bytes reads the document again and answers as a
+    /// replace, and the next one is unchanged.
     /// <para>
     /// The file is streamed from where it stands. One that can seek and has more than
     /// <see cref="MaxKnowledgeFileBytes"/> left is refused before anything is sent; one that cannot
@@ -814,7 +827,9 @@ public sealed partial class PlexonClient
     /// <para>
     /// A second import of the same vector store is a sync: files the store holds are skipped, new
     /// ones are added, and with <see cref="OpenAiImport.Prune"/> the ones gone from the vector store
-    /// are deleted. A run has 10 minutes. A run that stops early answers
+    /// are deleted. After a change of Plexon's reader the first sync reads every file again and counts
+    /// it in <see cref="OpenAiImportResult.Imported"/>, and the sync after it skips them. A run has
+    /// 10 minutes. A run that stops early answers
     /// <see cref="OpenAiImportResult.Done"/> false and no exception: when time ran out, calling it
     /// again picks up the rest; when a limit stopped it, the reason is the last entry of
     /// <see cref="OpenAiImportResult.Failed"/>, and calling again helps only after room is made. A
@@ -826,7 +841,8 @@ public sealed partial class PlexonClient
     /// of this library. <see cref="ErrorKey.OpenAiKeyRefused"/> means OpenAI refused it;
     /// <see cref="ErrorKey.OpenAiVectorStoreNotFound"/> that the key cannot see that vector store;
     /// <see cref="ErrorKey.OpenAiUnreachable"/> that OpenAI could not be reached, and a later call
-    /// may succeed.
+    /// may succeed. A third import while two are already running waits 30 seconds, then answers
+    /// <see cref="ErrorKey.KnowledgeBusy"/> (503 knowledge_busy), which is retryable.
     /// </para>
     /// </summary>
     /// <param name="import">The vector store, the key, and where to import.</param>

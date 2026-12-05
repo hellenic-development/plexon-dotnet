@@ -146,16 +146,179 @@ public sealed class ChatTests
         var chats = ChatRequests(fs);
         var max = CompanyChat.Shop.MaxToolRounds;
         Assert.Equal(max + 1, chats.Count);
-        var last = chats[max];
-        Assert.False(last.Json().TryGetProperty("mcp_tools", out _), "the last round still offered tools");
-        // The last round keeps the turn's role and is told to answer; every round before it sends
-        // the turn's role as it is.
-        Assert.Equal(role + "\nNo more lookups on this turn: answer from what you already have.", Role(last));
-        Assert.Equal(role, Role(chats[max - 1]));
+        // The last round sends what round one sent, the role and the tools, which keeps part of its
+        // opening in the prompt cache, and forbids a call with tool_choice none.
+        var (first, last) = (chats[0].Json(), chats[max].Json());
+        Assert.Equal("none", Str(last, "tool_choice"));
+        Assert.True(last.TryGetProperty("mcp_tools", out var lastTools) && lastTools.GetRawText() == first.GetProperty("mcp_tools").GetRawText(),
+            "the last round's tools differ from round one's: " + chats[max].BodyText);
+        for (var i = 0; i < chats.Count; i++)
+        {
+            Assert.True(Role(chats[i]) == role, $"round {i} sent another role:\n{Role(chats[i])}");
+            Assert.True(i == max || !chats[i].Json().TryGetProperty("tool_choice", out _), $"round {i} set tool_choice");
+        }
         var second = Messages(chats[1]);
         Assert.True(Str(second[2], "role") == "tool" && Str(second[2], "content")!.Contains("not available", StringComparison.Ordinal),
             "a failed tool call was left unanswered: " + chats[1].BodyText);
         Assert.Empty(v.History());
+    }
+
+    /// <summary>The sentence that closes the tool loop, as the model reads it.</summary>
+    private const string LastWord = "No more lookups on this turn: answer from what you already have.";
+
+    // The sentence that closes the loop rides the last tool result of the round before the last,
+    // as its final line: no message is added, no user message carries it, and no earlier round
+    // sends it. The history keeps it, so the next turn sends the same bytes the last round sent.
+    [Fact]
+    public void TestTheLastWordRidesTheLastToolResult()
+    {
+        using var shop = SetupTools(false);
+        var fs = shop.Fake;
+        static Script Ask(params string[] ids) =>
+            FakePlexon.Stream([.. ids.Select(id => ToolCallFrame(id, "plexon_nutrition", "{}")), "data:[DONE]"]);
+        fs.On("POST /api/v1/chat", Ask("call_1"), Ask("call_2"), Ask("call_3", "call_4"),
+            FakePlexon.Stream(ContentFrame("About 370 kcal."), "data:[DONE]"));
+        var v = shop.NewVisitor();
+        var evs = v.Say("Calories?");
+        Assert.True(evs[^1].Type == "done", "events:\n" + Trace(evs));
+        var chats = ChatRequests(fs);
+        var max = CompanyChat.Shop.MaxToolRounds;
+        Assert.Equal(max + 1, chats.Count);
+        for (var i = 0; i < max; i++)
+        {
+            Assert.False(chats[i].BodyText.Contains("No more lookups", StringComparison.Ordinal), $"round {i} already carried the last word");
+        }
+        var msgs = Messages(chats[max]);
+        // A question, two tool cycles of one call and one of two.
+        Assert.Equal(1 + 3 * 2 + 1, msgs.Length);
+        foreach (var m in msgs.Where(m => Str(m, "role") == "user"))
+        {
+            Assert.DoesNotContain("No more lookups", m.GetProperty("content").GetRawText(), StringComparison.Ordinal);
+        }
+        var (prev, final) = (msgs[^2], msgs[^1]);
+        Assert.True(Str(final, "role") == "tool" && Str(final, "tool_call_id") == "call_4", "the last message is " + final);
+        Assert.Equal(Str(prev, "content") + "\n" + LastWord, Str(final, "content"));
+
+        v.Say("Thanks");
+        var next = Messages(ChatRequests(fs)[max + 1]);
+        Assert.True(next.Length > msgs.Length && next.Take(msgs.Length).Select(m => m.GetRawText()).SequenceEqual(msgs.Select(m => m.GetRawText())),
+            "the next turn does not open with what the last round sent: " + ChatRequests(fs)[max + 1].BodyText);
+    }
+
+    // A model may call a tool in the last round anyway. None of the calls runs. With words beside
+    // them the words are the answer, kept as a plain assistant message the next turn can send.
+    [Fact]
+    public void TestALastRoundThatCallsAToolAnywayKeepsItsWords()
+    {
+        using var shop = SetupTools(false);
+        var fs = shop.Fake;
+        var ask = FakePlexon.Stream(ToolCallFrame("call_1", "plexon_nutrition", "{}"), "data:[DONE]");
+        fs.On("POST /api/v1/chat", ask, ask, ask,
+            FakePlexon.Stream(ContentFrame("About 370 kcal."), ToolCallFrame("call_9", "plexon_nutrition", "{}"), "data:[DONE]"),
+            FakePlexon.Stream(ContentFrame("You are welcome."), "data:[DONE]"));
+        var v = shop.NewVisitor();
+        var evs = v.Say("Calories?");
+        Assert.True(evs[^1].Type == "done", "events:\n" + Trace(evs));
+        var max = CompanyChat.Shop.MaxToolRounds;
+        Assert.True(ToolCalls(fs).Count == max, $"{ToolCalls(fs).Count} tool calls ran, want {max}: the last round's call must not run");
+        var h = v.History();
+        Assert.True(h.Count == 2 && h[1].Text == "About 370 kcal.", "history: " + h.Count);
+        v.Say("Thanks");
+        var next = Messages(ChatRequests(fs)[max + 1]);
+        var kept = next[^2];
+        Assert.True(Str(kept, "role") == "assistant" && Str(kept, "content") == "About 370 kcal." && !kept.TryGetProperty("tool_calls", out _),
+            "the kept answer is not a plain assistant message: " + kept);
+    }
+
+    // With tool calls and no words in the last round the turn fails and leaves no trace.
+    [Fact]
+    public void TestALastRoundThatOnlyCallsAToolFailsTheTurn()
+    {
+        using var shop = SetupTools(false);
+        var fs = shop.Fake;
+        var ask = FakePlexon.Stream(ToolCallFrame("call_1", "plexon_nutrition", "{}"), "data:[DONE]");
+        fs.On("POST /api/v1/chat", ask, ask, ask, ask, FakePlexon.Stream(ContentFrame("Hello."), "data:[DONE]"));
+        var v = shop.NewVisitor();
+        var evs = v.Say("Calories?");
+        Assert.True(evs[^1].Type == "error", "events:\n" + Trace(evs));
+        Assert.Equal(CompanyChat.Shop.MaxToolRounds, ToolCalls(fs).Count);
+        Assert.Empty(v.History());
+        v.Say("Hi");
+        Assert.Single(Messages(fs.Last()));
+    }
+
+    // Plexon's processing_failed, before the stream or as its error frame (which carries no kind),
+    // is worth a retry: the customer reads that, and never the shop's "call us" sentence for a turn
+    // the shop cannot fix.
+    [Theory]
+    [InlineData("before the stream")]
+    [InlineData("in the stream")]
+    [InlineData("in the stream, no status")]
+    [InlineData("in the stream, its kind")]
+    public void TestAnAnswerPlexonCouldNotGiveIsWorthARetry(string name)
+    {
+        const string words = "Plexon could not answer this request. Try again in a few minutes.";
+        using var shop = SetupTools(false);
+        shop.Fake.On("POST /api/v1/chat", name switch
+        {
+            "before the stream" => FakePlexon.Error(500, "processing_failed", words),
+            "in the stream" => FakePlexon.Stream("data:{\"type\":\"error\",\"error\":\"" + words + "\",\"status\":500,\"is_done\":true}"),
+            "in the stream, its kind" => FakePlexon.Stream("data:{\"type\":\"error\",\"error\":\"" + words + "\",\"kind\":\"processing_failed\",\"is_done\":true}"),
+            _ => FakePlexon.Stream("data:{\"type\":\"error\",\"error\":\"" + words + "\",\"is_done\":true}"),
+        });
+        var evs = shop.NewVisitor().Say("Hi");
+        Assert.True(evs[^1].Type == "error" && evs[^1].Text == "The assistant could not answer that. Try again in a few minutes.", name + ": events:\n" + Trace(evs));
+    }
+
+    // Every model busy on a stream ends with a 429 frame: kind processing_failed from a server that
+    // names it, no kind from one before that. Both read busy, as a 429 before the stream does.
+    [Theory]
+    [InlineData("before the stream")]
+    [InlineData("in the stream, its kind")]
+    [InlineData("in the stream, no kind")]
+    public void TestABusyModelOnAStreamReadsBusy(string name)
+    {
+        const string words = "Plexon is busy right now. Try again in a few minutes.";
+        using var shop = SetupTools(false);
+        shop.Fake.On("POST /api/v1/chat", name switch
+        {
+            "before the stream" => FakePlexon.Error(429, "rate_limited", "Too many calls.", "Retry-After: 1"),
+            "in the stream, its kind" => FakePlexon.Stream("data:{\"type\":\"error\",\"error\":\"" + words + "\",\"kind\":\"processing_failed\",\"status\":429,\"retry_after\":20,\"is_done\":true}"),
+            _ => FakePlexon.Stream("data:{\"type\":\"error\",\"error\":\"" + words + "\",\"status\":429,\"retry_after\":20,\"is_done\":true}"),
+        });
+        var evs = shop.NewVisitor().Say("Hi");
+        Assert.True(evs[^1].Type == "error" && evs[^1].Text == "The assistant is busy. Try again in a moment.", name + ": events:\n" + Trace(evs));
+    }
+
+    // A turn whose calls all went through and that still has nothing to show (an empty reply, or a
+    // model that asked for tools after it was told to answer) is not a lost connection: the
+    // customer reads that it could not be answered.
+    [Theory]
+    [InlineData("an empty reply")]
+    [InlineData("asking for tools to end")]
+    public void TestATurnWithNoAnswerIsNotALostConnection(string name)
+    {
+        using var shop = SetupTools(false);
+        var ask = FakePlexon.Stream(ToolCallFrame("call_1", "plexon_nutrition", "{}"), "data:[DONE]");
+        if (name == "an empty reply")
+        {
+            shop.Fake.On("POST /api/v1/chat", FakePlexon.Stream("data:[DONE]"));
+        }
+        else
+        {
+            shop.Fake.On("POST /api/v1/chat", ask, ask, ask, ask);
+        }
+        var evs = shop.NewVisitor().Say("Calories?");
+        Assert.True(evs[^1].Type == "error" && evs[^1].Text == "The assistant could not answer that. Try again in a few minutes.", name + ": events:\n" + Trace(evs));
+    }
+
+    // The other mappings stay: a refused key and spent credits are the shop's to fix.
+    [Fact]
+    public void TestTheShopsOwnFailuresStillSayCallTheShop()
+    {
+        const string shopLine = "The assistant is not available right now. Call the shop on 555 0142.";
+        Assert.Equal(shopLine, CompanyChat.Shop.CustomerMessage(new Plexon.PlexonException(401, Plexon.ErrorKey.Unauthorized, "no")));
+        Assert.Equal(shopLine, CompanyChat.Shop.CustomerMessage(new Plexon.PlexonException(402, Plexon.ErrorKey.CreditsExhausted, "no") { InStream = true }));
     }
 
     [Fact]

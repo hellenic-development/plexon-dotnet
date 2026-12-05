@@ -211,6 +211,7 @@ public sealed class KnowledgeTests
     [InlineData(400, ErrorKey.OpenAiKeyRefused)]
     [InlineData(404, ErrorKey.OpenAiVectorStoreNotFound)]
     [InlineData(502, ErrorKey.OpenAiUnreachable)]
+    [InlineData(400, ErrorKey.InvalidRequest)]
     public async Task ErrorKeysMatchTheirValues(int status, string key)
     {
         Assert.NotEqual("", key);
@@ -235,7 +236,7 @@ public sealed class KnowledgeTests
             ErrorKey.KnowledgeFormatUnsupported, ErrorKey.KnowledgeFileUnreadable, ErrorKey.KnowledgeFileNotUtf8,
             ErrorKey.KnowledgeFileScanned, ErrorKey.KnowledgeUploadTimeout, ErrorKey.KnowledgeBusy,
             ErrorKey.KnowledgeUnavailable, ErrorKey.OpenAiKeyRefused, ErrorKey.OpenAiVectorStoreNotFound,
-            ErrorKey.OpenAiUnreachable,
+            ErrorKey.OpenAiUnreachable, ErrorKey.InvalidRequest,
         ];
         string[] want =
         [
@@ -244,7 +245,7 @@ public sealed class KnowledgeTests
             "knowledge_format_unsupported", "knowledge_file_unreadable", "knowledge_file_not_utf8",
             "knowledge_file_scanned", "knowledge_upload_timeout", "knowledge_busy",
             "knowledge_unavailable", "openai_key_refused", "openai_vector_store_not_found",
-            "openai_unreachable",
+            "openai_unreachable", "invalid_request",
         ];
         Assert.Equal(want, got);
     }
@@ -536,6 +537,24 @@ public sealed class KnowledgeTests
         Assert.Equal(KnowledgePath + "/stores/s1/documents/d1", r.Path);
     }
 
+    // Go's TestKnowledgeRenameWithAnEmptyName.
+    [Fact]
+    public async Task RenameWithAnEmptyName()
+    {
+        using var fs = new FakeServer();
+        using (var u = fs.NewClient(UserKey))
+        {
+            await Assert.ThrowsAsync<PlexonWrongKeyException>(() => u.RenameKnowledgeStoreAsync("s1", ""));
+        }
+        Assert.Empty(fs.Requests);
+
+        using var c = fs.NewClient(CompanyKey);
+        var e = await Assert.ThrowsAnyAsync<ArgumentException>(() => c.RenameKnowledgeStoreAsync("s1", ""));
+        Assert.IsNotType<PlexonWrongKeyException>(e);
+        Assert.Contains("name", e.Message);
+        Assert.Empty(fs.Requests);
+    }
+
     // Go's TestKnowledgeNotFoundIsTyped.
     [Fact]
     public async Task NotFoundIsTyped()
@@ -813,6 +832,23 @@ public sealed class KnowledgeTests
 
         err = await UploadAnswer(FakeServer.Error(422, "knowledge_file_unreadable", "The file is not UTF-8 text."));
         Assert.IsType<PlexonException>(err);
+    }
+
+    // Go's TestKnowledgeUploadToAFullStoreIsInvalidRequest. A full store answers 400
+    // invalid_request with the server's own sentence (server/internal/knowledgestore/ingest.go,
+    // the document count check). It is a plain error, and sending the same file again does not
+    // help.
+    [Fact]
+    public async Task UploadToAFullStoreIsInvalidRequest()
+    {
+        var err = await UploadAnswer(FakeServer.Error(400, "invalid_request", "A store can have at most 10,000 documents."));
+        var pe = Assert.IsType<PlexonException>(err);
+        Assert.Equal(400, pe.Status);
+        Assert.Equal(ErrorKey.InvalidRequest, pe.Key);
+        Assert.Equal("A store can have at most 10,000 documents.", pe.Message);
+        Assert.Equal("", pe.DocumentId);
+        Assert.False(pe.Retryable);
+        Assert.True(err is PlexonException { Key: "invalid_request" });
     }
 
     // Go's TestKnowledgeUploadWorkbookTooLargeIsPlain.

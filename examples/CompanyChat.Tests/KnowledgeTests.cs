@@ -191,8 +191,8 @@ public sealed class KnowledgeTests
     }
 
     // With --knowledge the role names the store by its name and widens "only the shop facts"; the
-    // last round keeps it and is told to answer. Without the flag the role is the one it always
-    // was, though Plexon lists the knowledge tools.
+    // last round sends it unchanged. Without the flag the role is the one it always was, though
+    // Plexon lists the knowledge tools.
     [Theory]
     [InlineData("knowledge", false, true, TestRoles.Knowledge)]
     [InlineData("knowledge and web", true, true, TestRoles.KnowledgeWeb)]
@@ -208,7 +208,7 @@ public sealed class KnowledgeTests
         var max = CompanyChat.Shop.MaxToolRounds;
         Assert.Equal(max + 1, chats.Count);
         Assert.True(want == Role(chats[0]), $"{name}: the role:\n{Role(chats[0])}\nwant:\n{want}");
-        Assert.Equal(want + "\nNo more lookups on this turn: answer from what you already have.", Role(chats[max]));
+        Assert.Equal(want, Role(chats[max]));
         if (!knowledge)
         {
             foreach (var s in new[] { "knowledge", "documents", "Harbour" })
@@ -673,5 +673,166 @@ public sealed class KnowledgeTests
         }
         Assert.True(body.Contains("textContent", StringComparison.Ordinal), "addPassages sets no textContent");
         Assert.Contains("id=\"dev-store\"", await hc.GetStringAsync("/index.html"), StringComparison.Ordinal);
+    }
+
+    // --- The knowledge field beside the tools ---------------------------------------------------
+
+    private static readonly KnowledgeUsagePassage PriceList = new() { Ref = "kp_kayak_single_hour", Store = "harbour-kayaks", Document = "rentals/price-list.md", Path = ["Prices", "Single kayak"], Chars = 44 };
+    private static readonly KnowledgeUsagePassage RulesPassage = new() { Ref = "kp_rules_channel", Store = "harbour-kayaks", Document = "rules.md", Path = ["On the water"], Chars = 120 };
+
+    /// <summary>
+    /// The knowledge event of a chat stream that found <paramref name="passages"/>, or served false
+    /// with <paramref name="reason"/> when it is not empty.
+    /// </summary>
+    private static string KnowledgeFrame(string reason, params KnowledgeUsagePassage[] passages) =>
+        "data:" + JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["type"] = "knowledge",
+            ["knowledge"] = new KnowledgeUsage { Served = reason == "", Passages = passages, Chars = passages.Sum(p => p.Chars), Reason = reason },
+        });
+
+    /// <summary>The knowledge member of a chat call, null when the call carried none.</summary>
+    private static string? KnowledgeAskOf(RecordedRequest r) =>
+        r.Json().TryGetProperty("knowledge", out var k) ? k.GetRawText() : null;
+
+    // With --knowledge every call of a turn carries the field with the one store's id, the question
+    // call, each tool round and the last round, beside the two knowledge tools. Without the flag no
+    // call carries it.
+    [Theory]
+    [InlineData("knowledge", false, true)]
+    [InlineData("knowledge and web", true, true)]
+    [InlineData("no flags", false, false)]
+    [InlineData("web", true, false)]
+    public void TestEveryCallOfAKnowledgeTurnCarriesTheField(string name, bool web, bool knowledge)
+    {
+        using var shop = SetupKnowledge(web, knowledge ? Kayaks : null, new() { ["plexon_nutrition"] = FakePlexon.Error(429, "rate_limited", "Too many calls.", "Retry-After: 1") });
+        var fs = shop.Fake;
+        fs.On("POST /api/v1/chat", FakePlexon.Stream("""data:{"type":"tool_call","tool_id":"call_1","name":"plexon_nutrition","args":"{}"}""", "data:[DONE]"));
+        shop.NewVisitor().Say("Calories?");
+        var chats = ChatRequests(fs);
+        var max = CompanyChat.Shop.MaxToolRounds;
+        Assert.Equal(max + 1, chats.Count);
+        for (var i = 0; i < chats.Count; i++)
+        {
+            var got = KnowledgeAskOf(chats[i]);
+            if (!knowledge)
+            {
+                Assert.True(got is null, $"{name}: call {i} carried knowledge {got} without --knowledge");
+                continue;
+            }
+            Assert.True(got == """{"stores":["6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b"]}""", $"{name}: call {i} carried knowledge {got}");
+            Assert.True(ToolNames(chats[i]).Contains(KnowledgeSearchTool), $"{name}: call {i} carried the field without the knowledge tools");
+        }
+    }
+
+    // A one-call web turn on a --knowledge server holds no tools, so it carries no field either:
+    // Plexon refuses the field beside web tools.
+    [Fact]
+    public void TestAOneCallTurnCarriesNoField()
+    {
+        using var shop = SetupKnowledge(true, Kayaks);
+        var fs = shop.Fake;
+        fs.On("POST /api/v1/chat", FakePlexon.Stream("""data:{"type":"content","content":"Hello."}""", "data:[DONE]"));
+        shop.NewVisitor().SayWith(new Dictionary<string, object?> { ["message"] = "Hi", ["web"] = new Dictionary<string, bool> { ["one_call"] = true } });
+        var chats = ChatRequests(fs);
+        Assert.Single(chats);
+        Assert.True(chats[0].Json().TryGetProperty("web_tools", out _), "the one-call turn sent no web_tools");
+        Assert.Null(KnowledgeAskOf(chats[0]));
+    }
+
+    // A picture sent with no words has nothing to search for, so no call of its turn asks for
+    // knowledge, the tool rounds and the last round included.
+    [Fact]
+    public void TestAPictureAloneAsksForNoKnowledge()
+    {
+        using var shop = SetupKnowledge(false, Kayaks, new() { ["plexon_nutrition"] = FakePlexon.Error(429, "rate_limited", "Too many calls.", "Retry-After: 1") });
+        var fs = shop.Fake;
+        fs.On("POST /api/v1/chat", FakePlexon.Stream("""data:{"type":"tool_call","tool_id":"call_1","name":"plexon_nutrition","args":"{}"}""", "data:[DONE]"));
+        shop.NewVisitor().SayWith(new Dictionary<string, object?> { ["message"] = "", ["images"] = new[] { TinyPng } });
+        var chats = ChatRequests(fs);
+        Assert.Equal(CompanyChat.Shop.MaxToolRounds + 1, chats.Count);
+        for (var i = 0; i < chats.Count; i++)
+        {
+            var got = KnowledgeAskOf(chats[i]);
+            Assert.True(got is null, $"call {i} of a picture alone carried knowledge {got}");
+        }
+    }
+
+    public static TheoryData<string, string, string> FieldLines => new()
+    {
+        { "served", KnowledgeFrame("", PriceList, RulesPassage), "step:Read 2 passages from Harbour Kayaks handbook\n" },
+        { "one", KnowledgeFrame("", PriceList), "step:Read 1 passage from Harbour Kayaks handbook\n" },
+        { "nothing", KnowledgeFrame(""), "step:Found no passage in Harbour Kayaks handbook for the question\n" },
+        { "not served", KnowledgeFrame("busy"), "step:Harbour Kayaks handbook could not be searched\n" },
+        { "unavailable", KnowledgeFrame(KnowledgeReason.Unavailable), "step:Harbour Kayaks handbook could not be searched\n" },
+        // A reason Plexon adds later still reads as a store that failed.
+        { "a new reason", KnowledgeFrame("some_new_reason"), "step:Harbour Kayaks handbook could not be searched\n" },
+        // Nothing to search for is not a store that failed: no line.
+        { "no query", KnowledgeFrame(KnowledgeReason.NoQuery), "" },
+    };
+
+    // What the field did shows as one step before the answer, as a tool call does: the passages
+    // read, nothing found, or a store that could not be searched. The turn's cost is the metered
+    // frames, which hold the fee.
+    [Theory]
+    [MemberData(nameof(FieldLines))]
+    public void TestTheFieldsLineReachesThePage(string name, string frame, string want)
+    {
+        using var shop = SetupKnowledge(false, Kayaks);
+        var fs = shop.Fake;
+        fs.On("POST /api/v1/chat", FakePlexon.Stream(frame, Text("18 euros an hour."),
+            """data:{"type":"metered","metered":{"cost":0,"cost_microcredits":150000,"rate_card":"peak","purchased":0}}""", "data:[DONE]"));
+        var evs = shop.NewVisitor().Say("How much is a kayak?");
+        Assert.True(Trace(evs) == want + "delta\ndone", $"{name}: events:\n{Trace(evs)}");
+        Assert.True(evs[^1].Cost == 0.15, $"{name}: the turn's cost = {evs[^1].Cost}, want the metered 0.15");
+    }
+
+    // A chat call Plexon refuses for the knowledge field (the store was deleted after the help desk
+    // started, or the field itself is wrong) is the shop's to fix, so the customer reads the shop's
+    // line.
+    [Theory]
+    [InlineData("the store is gone")]
+    [InlineData("the field")]
+    public void TestAKnowledgeFieldPlexonRefusesReadsTheShopsLine(string name)
+    {
+        using var shop = SetupKnowledge(false, Kayaks);
+        shop.Fake.On("POST /api/v1/chat", name == "the store is gone"
+            ? FakePlexon.Error(404, "knowledge_store_not_found", "No knowledge store with that id.")
+            : FakePlexon.Error(400, "validation_error", "knowledge.stores: at most 16 stores."));
+        var evs = shop.NewVisitor().Say("How much is a kayak?");
+        Assert.True(evs[^1].Type == "error" && evs[^1].Text == "The assistant is not available right now. Call the shop on 555 0142.", $"{name}: events:\n{Trace(evs)}");
+    }
+
+    // A turn whose first call answers from the passages makes one model call and runs no tool. A
+    // turn that searches again gets the line once: the tool round reads the same passages again, for
+    // free, and says nothing new.
+    [Fact]
+    public void TestAnAnswerFromThePassagesMakesOneModelCall()
+    {
+        using (var shop = SetupKnowledge(false, Kayaks))
+        {
+            var fs = shop.Fake;
+            fs.On("POST /api/v1/chat", FakePlexon.Stream(KnowledgeFrame("", PriceList), Text("18 euros an hour, from rentals/price-list.md."), "data:[DONE]"));
+            var v = shop.NewVisitor();
+            v.Say("How much is a single kayak?");
+            Assert.True(ChatRequests(fs).Count == 1 && ToolCalls(fs).Count == 0, $"{ChatRequests(fs).Count} model calls and {ToolCalls(fs).Count} tool calls, want 1 and 0");
+            var h = v.History();
+            Assert.True(h.Count == 2 && h[1].Text == "18 euros an hour, from rentals/price-list.md.", "history: " + h.Count);
+        }
+        using (var shop = SetupKnowledge(false, Kayaks))
+        {
+            var fs = shop.Fake;
+            fs.On("POST /api/v1/chat",
+                FakePlexon.Stream(KnowledgeFrame(""), ToolCallFrame("call_1", KnowledgeSearchTool, """{"query":"single kayak price"}"""), "data:[DONE]"),
+                FakePlexon.Stream(KnowledgeFrame(""), Text("18 euros an hour."), "data:[DONE]"));
+            var evs = shop.NewVisitor().Say("What does one boat cost?");
+            Assert.Equal("""
+                step:Found no passage in Harbour Kayaks handbook for the question
+                step:Searching Harbour Kayaks handbook for "single kayak price"
+                passages:Harbour Kayaks handbook:2
+                delta
+                done
+                """.ReplaceLineEndings("\n"), Trace(evs));
+        }
     }
 }

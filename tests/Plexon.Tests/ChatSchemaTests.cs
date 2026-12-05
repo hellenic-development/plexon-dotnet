@@ -861,6 +861,7 @@ public class ChatSchemaTests
             ["Tools"] = new[] { new Tool { Name = "t", InputSchema = Json("""{"type":"object"}""") } },
             ["ToolChoice"] = ToolChoice.Auto,
             ["WebTools"] = new WebTools { Search = true },
+            ["Knowledge"] = new KnowledgeAsk { Stores = ["harbour-kayaks"] },
             ["ResponseStyle"] = "concise",
             ["InputModality"] = "voice",
             ["Examples"] = new[] { new Example { Input = "a", Output = "b" } },
@@ -876,13 +877,40 @@ public class ChatSchemaTests
             p.SetValue(req, samples[p.Name]);
         }
         var repair = new PlexonSchemaMismatchException(null, [new SchemaProblem { Message = "empty answer" }]).BuildRepairRequest(req);
-        foreach (var p in props.Where(p => p.Name != "Messages"))
+        // Knowledge is the one exemption: the repair's last message is the repair instruction, so the
+        // server would search for its words and charge the question's fee again
+        // (BuildRepairRequest_CarriesNoKnowledge).
+        foreach (var p in props.Where(p => p.Name is not "Messages" and not "Knowledge"))
         {
             Assert.True(Equals(samples[p.Name], p.GetValue(repair)), $"BuildRepairRequest did not carry {p.Name} over");
         }
         Assert.Equal(
             [Message.UserText("x"), Message.UserText("Your previous answer did not match the required JSON schema. Problems: (root): empty answer. Answer again with the JSON document only: no Markdown code fence and no other text.")],
             repair.Messages!);
+    }
+
+    // A repair request carries no Knowledge: its last message is the repair instruction, so the
+    // server would search for those words and charge the question's fee again. The caller's request
+    // keeps its own.
+    [Fact]
+    public async Task BuildRepairRequest_CarriesNoKnowledge()
+    {
+        var ask = new KnowledgeAsk { Stores = ["menu"] };
+        var req = new ChatRequest
+        {
+            Messages = [Message.UserText("x")],
+            ResponseFormat = ResponseFormat.JsonSchema("answer", Json(AnswerSchemaText)),
+            Knowledge = ask,
+        };
+        var repair = new PlexonSchemaMismatchException(null, [new SchemaProblem { Path = "/ok", Message = "missing" }]).BuildRepairRequest(req);
+        Assert.Null(repair.Knowledge);
+        Assert.Same(ask, req.Knowledge);
+
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Json(200, PlainAnswer("""{"ok":true}""")));
+        using var c = fs.NewClient(CompanyKey);
+        await c.Account("a").ChatAsync(repair);
+        Assert.False(fs.Last().BodyText.Contains("\"knowledge\"", StringComparison.Ordinal), $"the repair request sent knowledge: {fs.Last().BodyText}");
     }
 
     // A repair built from a real mismatch carries the mended answer, not the fenced text the model

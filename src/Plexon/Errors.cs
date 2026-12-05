@@ -376,7 +376,8 @@ public class PlexonException : Exception
     /// Comes with a refusal of a knowledge upload that left a failed document in the store: its id.
     /// It counts against your company's storage until a file with the same path and name replaces
     /// it, or <see cref="PlexonClient.DeleteKnowledgeDocumentAsync"/> deletes it by this id. Empty
-    /// otherwise.
+    /// otherwise, and empty too when the store already held a ready reading of the same bytes under
+    /// the same path and name, which the refusal left as it was.
     /// </summary>
     public string DocumentId { get; init; } = "";
 
@@ -624,7 +625,9 @@ public sealed class PlexonSchemaMismatchException : Exception
     /// <paramref name="request"/>, then the answer that did not match as an assistant message (left
     /// out when there is none or its text is empty), then one user message that names every problem
     /// and asks for the JSON document alone. Every other setting is carried over, the same
-    /// <see cref="ResponseFormat"/> included, and <paramref name="request"/> is not changed.
+    /// <see cref="ResponseFormat"/> included, and <paramref name="request"/> is not changed. A repair
+    /// request carries no <see cref="ChatRequest.Knowledge"/>; set it again, with
+    /// <see cref="KnowledgeAsk.Query"/>, if the repair needs the passages; that call pays the fee again.
     /// <para>
     /// The library sends nothing. Sending the repair request is a second call, charged like the
     /// first, and the choice is yours. An empty answer, or one of white space only, is the case it
@@ -642,7 +645,11 @@ public sealed class PlexonSchemaMismatchException : Exception
             messages.Add(Plexon.Message.AssistantText(Response.Response));
         }
         messages.Add(Plexon.Message.UserText(SchemaDocument.RepairText(Problems)));
-        return request.CopyWith(messages);
+        var repair = request.CopyWith(messages);
+        // The last message is the repair instruction: a search for its words finds nothing useful
+        // and would charge the question's fee again.
+        repair.Knowledge = null;
+        return repair;
     }
 }
 

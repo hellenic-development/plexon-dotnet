@@ -49,7 +49,7 @@ internal static class TestRoles
     /// <summary>The knowledge lines, written out as the role carries them for the store "Harbour Kayaks handbook".</summary>
     public const string KnowledgeLines =
         "Beside the shop facts you may also use the shop's stored documents, \"Harbour Kayaks handbook\". The shop facts come first.\n" +
-        "For any question the shop facts do not answer, search the documents with the plexon_knowledge_search tool before you answer or say you do not know. Write query as a standalone phrase in the language the documents are written in, and put other wordings in queries.\n" +
+        "Passages of the documents found for the customer's message come with it. For any question the shop facts do not answer, answer from those passages when they hold the answer; when they do not, search the documents with the plexon_knowledge_search tool before you answer or say you do not know. Write query as a standalone phrase in the language the documents are written in, and put other wordings in queries.\n" +
         "When a result is cut short or you need the text around it, read around it with the plexon_knowledge_read tool and the result's ref.\n" +
         "When an answer comes from the documents, say which document.";
 

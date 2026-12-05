@@ -20,9 +20,6 @@ internal readonly record struct Scope
     /// <summary>The name of the knowledge store <c>--knowledge</c> named.</summary>
     public string? StoreName { get; init; }
 
-    /// <summary>The last round of a turn with tools: this call offers none.</summary>
-    public bool LastRound { get; init; }
-
     /// <summary>The conversation kept a reply of a one-call turn the web served.</summary>
     public bool SearchedBefore { get; init; }
 }
@@ -34,9 +31,8 @@ internal readonly record struct Scope
 /// The role is built per turn by <see cref="ShopRole"/> from these pieces, because it says what THIS
 /// call can do: the tools it holds, or the web inside the one call. It carries no line that works
 /// around a missing tool: Plexon tells a call that holds no tools that it has none, and does not
-/// serve a reply that is the text of a tool call. The one call whose role names tools it does not
-/// hold is the last round of the tool loop, which keeps the turn's role and adds
-/// <see cref="LastRound"/>.
+/// serve a reply that is the text of a tool call. Every round of a turn sends the same role, the
+/// last round of the tool loop too (see <see cref="Shop.LastRoundNote"/>).
 /// </para>
 /// </summary>
 internal static class Roles
@@ -65,9 +61,11 @@ internal static class Roles
 
     // For a turn that holds the knowledge tools; {0} is the store's name. Its first line widens
     // Common's "use only the shop facts": without it the model refuses to answer from the documents.
+    // Its second line points at the passages the call's Knowledge field hands over first, so a
+    // question they answer takes one call.
     private const string Knowledge =
         "Beside the shop facts you may also use the shop's stored documents, \"{0}\". The shop facts come first.\n" +
-        "For any question the shop facts do not answer, search the documents with the plexon_knowledge_search tool before you answer or say you do not know. Write query as a standalone phrase in the language the documents are written in, and put other wordings in queries.\n" +
+        "Passages of the documents found for the customer's message come with it. For any question the shop facts do not answer, answer from those passages when they hold the answer; when they do not, search the documents with the plexon_knowledge_search tool before you answer or say you do not know. Write query as a standalone phrase in the language the documents are written in, and put other wordings in queries.\n" +
         "When a result is cut short or you need the text around it, read around it with the plexon_knowledge_read tool and the result's ref.\n" +
         "When an answer comes from the documents, say which document.";
 
@@ -78,9 +76,6 @@ internal static class Roles
     // the web.
     private const string WebAfterKnowledge =
         "When neither the shop facts nor the documents answer a question, say so, then search the web with the plexon_web_search tool. When the customer sends links, read them with the plexon_read_url tool, all of them in one call.";
-
-    // For the last round of the tool loop, which offers no tools but keeps the role that names them.
-    private const string LastRound = "No more lookups on this turn: answer from what you already have.";
 
     private const string ShopFirst = "Answer questions about the shop from the shop facts first.";
 
@@ -108,8 +103,12 @@ internal static class Roles
 
     /// <summary>
     /// The role of one call. A turn with tools on a server without <c>--web</c> gets the role this
-    /// example has always sent, word for word, on every round but the last. With <c>--knowledge</c>
-    /// the knowledge lines come after the food lookup's and before the web's.
+    /// example has always sent, word for word, on every round. With <c>--knowledge</c> the knowledge
+    /// lines come after the food lookup's and before the web's.
+    /// <para>
+    /// The role is the same on every round of a turn, the last one included: it opens every call,
+    /// so one changed byte here would cost the cached prompt of the whole call.
+    /// </para>
     /// </summary>
     public static string ShopRole(Scope c)
     {
@@ -123,10 +122,6 @@ internal static class Roles
             { Tools: true } => [Common, Tools],
             _ => [Common, Picture],
         };
-        if (c.Tools && c.LastRound)
-        {
-            lines.Add(LastRound);
-        }
         if (c.SearchedBefore && (c.Web is not null || c.HasWebTools))
         {
             lines.Add(EarlierWeb);

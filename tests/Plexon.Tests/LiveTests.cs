@@ -56,8 +56,10 @@ public sealed class ByNameOrderer : ITestCaseOrderer
 ///                           sent (two charged calls; a second answer that misses B is reported,
 ///                           not failed)
 /// PLEXON_LIVE_KNOWLEDGE=1   also makes one knowledge store of its own, uploads to it (free),
-///                           makes three served calls of the two knowledge tools (0.3 credits)
-///                           and deletes the store; it never touches a store it did not make
+///                           makes three served calls of the two knowledge tools (0.3 credits),
+///                           one chat call with knowledge naming that store (the model's cost
+///                           plus 0.1 credit) and deletes the store; it never touches a store it
+///                           did not make
 /// PLEXON_LIVE_HANDLE        the account the knowledge tool calls are made for,
 ///                           plexon-dotnet-live when unset (one fixed handle, so only the first
 ///                           run makes an account)
@@ -1243,10 +1245,11 @@ public class LiveTests(ITestOutputHelper output)
 
     /// <summary>
     /// Go's TestLive17Knowledge, with three served tool calls where Go makes six. It makes one
-    /// knowledge store, fills it, calls the two knowledge tools on it and deletes it. Every write
-    /// goes to that store alone: the test never changes or deletes a store it did not make.
-    /// Managing the store is free; the tools step makes three served calls, 0.3 credits, charged to
-    /// the account <c>PLEXON_LIVE_HANDLE</c> names (<c>plexon-dotnet-live</c> when unset: one fixed
+    /// knowledge store, fills it, calls the two knowledge tools on it, makes one chat call with
+    /// <see cref="ChatRequest.Knowledge"/> naming it, and deletes it. Every write goes to that store
+    /// alone: the test never changes or deletes a store it did not make. Managing the store is free;
+    /// the tools step makes three served calls, 0.3 credits, and the chat step one call, the model's
+    /// cost plus 0.1 credit, all charged to the account <c>PLEXON_LIVE_HANDLE</c> names (<c>plexon-dotnet-live</c> when unset: one fixed
     /// handle, so only the first run makes an account).
     /// </summary>
     [LiveFact("PLEXON_LIVE_KNOWLEDGE")]
@@ -1454,13 +1457,15 @@ public class LiveTests(ITestOutputHelper output)
 
             // The step returns at once when the uploads did not finish, so the finally's errors still
             // reach the failure message below.
-            await StepAsync("tools", async () =>
+            var toolsRan = false;
+            var tools = await StepAsync("tools", async () =>
             {
                 if (!uploaded)
                 {
                     output.WriteLine("the knowledge tools are not called: the uploads did not finish");
                     return;
                 }
+                toolsRan = true;
                 // Another server instance keeps a store's catalog for up to 60 seconds, and one loaded
                 // before the test's last write refuses the store or lists the company without it.
                 // Wait until 65 seconds after that write; a server on this machine is one instance.
@@ -1594,6 +1599,45 @@ public class LiveTests(ITestOutputHelper output)
                     output.WriteLine($"not a ref, refused and free: {e.Message}");
                 }
             });
+
+            // One chat call that names the store in Knowledge: the server searches it for the
+            // question and hands the passages to the model. The tools step already waited out the
+            // other instances' catalogs.
+            if (!tools || !toolsRan)
+            {
+                output.WriteLine("the chat call with knowledge is not made: the tools step did not finish");
+            }
+            else
+            {
+                await StepAsync("chat with knowledge", async () =>
+                {
+                    var slug = (await c.GetKnowledgeStoreAsync(store.Id, Within(TimeSpan.FromMinutes(1)))).Store.Slug;
+                    var resp = await acct.ChatAsync(new ChatRequest
+                    {
+                        Messages = [Message.UserText("How much does a single kayak cost for an hour?")],
+                        Instructions = "Answer in one short sentence, from the passages you are given.",
+                        SmallPrompt = true,
+                        Knowledge = new KnowledgeAsk { Stores = [store.Id] },
+                    }, Within(TimeSpan.FromSeconds(90)));
+                    output.WriteLine($"answer: {resp.Response}");
+                    var k = resp.Knowledge;
+                    Assert.True(k is not null, "the answer carries no knowledge: the server did not read the field");
+                    output.WriteLine($"knowledge: served {k.Served}, {k.Passages.Count} passages, {k.Chars} characters, reason \"{k.Reason}\"");
+                    if (!k.Served || k.Reason is not null)
+                    {
+                        Errorf($"knowledge was not served: {k}");
+                    }
+                    if (!k.Passages.Any(p => p.Store == slug && p.Ref != "" && p.Document != ""))
+                    {
+                        Errorf($"no passage came from store {slug}: {k.Passages.Count} passages");
+                    }
+                    const long fee = 100_000; // 0.1 credit, inside the call's own charge
+                    if (resp.Metered is not { } m || m.CostMicrocredits < fee)
+                    {
+                        Errorf($"metered = {resp.Metered}, want at least the fee of {fee} microcredits");
+                    }
+                });
+            }
         }
         finally
         {

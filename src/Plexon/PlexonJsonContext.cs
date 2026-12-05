@@ -37,6 +37,9 @@ namespace Plexon;
 [JsonSerializable(typeof(ChatWire))]
 [JsonSerializable(typeof(ChatResponse))]
 [JsonSerializable(typeof(ChatFrame))]
+[JsonSerializable(typeof(KnowledgeAskWire))]
+[JsonSerializable(typeof(KnowledgeUsage))]
+[JsonSerializable(typeof(KnowledgeUsagePassage))]
 // Hosted tools
 [JsonSerializable(typeof(RpcRequest))]
 [JsonSerializable(typeof(RpcResponse))]

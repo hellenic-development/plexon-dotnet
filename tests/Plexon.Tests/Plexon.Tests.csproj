@@ -21,6 +21,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <None Include="testdata\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="testdata\**\*.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

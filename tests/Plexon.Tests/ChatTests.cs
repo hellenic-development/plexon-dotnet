@@ -255,6 +255,32 @@ public class ChatTests
         Assert.Equal(90000, resp.Metered!.CostMicrocredits);
     }
 
+    // Go's TestChatStreamProcessingFailedIsRetryable. A streamed call by key that Plexon could not
+    // answer ends with an error event of kind processing_failed: every model's reply was refused,
+    // or every model was busy. Both frames are the server's bytes. The same turn may be sent again,
+    // so the error is retryable, and it came after the stream opened.
+    [Theory]
+    [InlineData(
+        """data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","is_done":true}""",
+        "Plexon could not answer this request. Try again in a few minutes.", 0, 0)]
+    [InlineData(
+        """data:{"type":"error","error":"Plexon is busy right now. Try again in a few minutes.","kind":"processing_failed","status":429,"retry_after":20,"is_done":true}""",
+        "Plexon is busy right now. Try again in a few minutes.", 429, 20)]
+    public async Task ChatStream_ProcessingFailedIsRetryable(string frame, string message, int status, int retryAfter)
+    {
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Stream(frame));
+        using var c = fs.NewClient(CompanyKey);
+        var s = await ChatOnce(c);
+        var pe = await Assert.ThrowsAsync<PlexonException>(() => s.CollectAsync());
+        Assert.Equal(ErrorKey.ProcessingFailed, pe.Key);
+        Assert.True(pe.Retryable);
+        Assert.True(pe.InStream);
+        Assert.Equal(status, pe.Status);
+        Assert.Equal(TimeSpan.FromSeconds(retryAfter), pe.RetryAfter);
+        Assert.Equal(message, pe.Message);
+    }
+
     // Go's TestStreamLostConnectionIsACut, its chat half.
     [Fact]
     public async Task ChatStream_StreamLostConnectionIsACut()

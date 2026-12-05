@@ -34,6 +34,12 @@ public enum ChatEventType
 
     /// <summary>One citation, in <see cref="ChatEvent.Citation"/>. It follows the text it supports.</summary>
     Citation,
+
+    /// <summary>
+    /// What a turn with <see cref="ChatRequest.Knowledge"/> found, in <see cref="ChatEvent.Knowledge"/>.
+    /// It arrives once, before the first piece of the reply.
+    /// </summary>
+    Knowledge,
 }
 
 /// <summary>The wire names of the event types.</summary>
@@ -52,6 +58,7 @@ internal static class ChatEventTypes
             "web_tool" => (true, ChatEventType.WebTool),
             "sources" => (true, ChatEventType.Sources),
             "citation" => (true, ChatEventType.Citation),
+            "knowledge" => (true, ChatEventType.Knowledge),
             _ => (false, default),
         };
         return ok;
@@ -90,6 +97,12 @@ public sealed class ChatEvent
 
     /// <summary>The citation, on a citation event.</summary>
     public Citation? Citation { get; init; }
+
+    /// <summary>
+    /// What the search found, on a knowledge event. Its lists cannot be edited, so it is the same
+    /// value <see cref="ChatStream.GetResponse"/> answers.
+    /// </summary>
+    public KnowledgeUsage? Knowledge { get; init; }
 }
 
 /// <summary>One piece of a streamed tool call.</summary>
@@ -146,6 +159,9 @@ internal sealed class ChatFrame
 
     [JsonPropertyName("citation")]
     public Citation? Citation { get; init; }
+
+    [JsonPropertyName("knowledge")]
+    public KnowledgeUsage? Knowledge { get; init; }
 }
 
 /// <summary>
@@ -167,6 +183,9 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     private JsonElement? _reasoningItems;
     private int _contextWindow;
     private WebUsage? _web;
+
+    // _knowledge is the first knowledge event's usage, frozen: the event and every response share it.
+    private KnowledgeUsage? _knowledge;
 
     // _started is false while the first pieces are held back to tell whether the reply opens with
     // the end-of-answer marker. _trimLead is set after a marker, until the reply's first visible
@@ -192,10 +211,10 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     /// <summary>
     /// Answers what the stream has gathered so far: the reply, the tool calls rebuilt from their
     /// pieces, the usage and the charge, and on a turn with web tools the sources, the citations and
-    /// the last usage event's web counts. After a stream that failed it holds the part that arrived;
-    /// see <see cref="ChatResponse.Web"/> for what its counts are then. Each call builds a new value,
-    /// with lists of its own that cannot be edited, so nothing you do to it changes what the stream
-    /// gathers.
+    /// the last usage event's web counts, and on a turn with <see cref="ChatRequest.Knowledge"/> what
+    /// the search found. After a stream that failed it holds the part that arrived; see
+    /// <see cref="ChatResponse.Web"/> for what its counts are then. Each call builds a new value,
+    /// with lists that cannot be edited, so nothing you do to it changes what the stream gathers.
     /// <para>
     /// The reply is the text as it arrived, with only the end-of-answer marker cut, even on a turn
     /// with a <see cref="ChatRequest.ResponseFormat"/>: it does not take off a code fence and does
@@ -225,6 +244,7 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
             Sources = _sources is null ? null : [.. _sources],
             Citations = _citations is null ? null : [.. _citations],
             Web = _web,
+            Knowledge = _knowledge,
             Marketplaces = Marketplaces,
         };
     }
@@ -277,8 +297,9 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     }
 
     /// <summary>
-    /// Reads an answer that came as one JSON body, gathers it, and queues its events: sources, the
-    /// reply, each citation, the usage, the charge. Each event gets its own copy of a list.
+    /// Reads an answer that came as one JSON body, gathers it, and queues its events: the knowledge
+    /// usage, sources, the reply, each citation, the usage, the charge. Each event gets its own copy
+    /// of a list; the knowledge usage is frozen once and shared.
     /// </summary>
     internal async Task ReadWholeAsync(CancellationToken cancellationToken)
     {
@@ -313,7 +334,12 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
         _web = whole.Web;
         _sources = whole.Sources is null ? null : [.. whole.Sources];
         _citations = whole.Citations is null ? null : [.. whole.Citations];
+        _knowledge = whole.Knowledge?.Frozen();
 
+        if (_knowledge is not null)
+        {
+            Enqueue(new ChatEvent { Type = ChatEventType.Knowledge, Knowledge = _knowledge });
+        }
         if (_sources is { Count: > 0 })
         {
             Enqueue(new ChatEvent { Type = ChatEventType.Sources, Sources = [.. _sources] });
@@ -413,6 +439,15 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
                 }
                 (_citations ??= []).Add(f.Citation);
                 ev = new ChatEvent { Type = t, Citation = f.Citation };
+                return true;
+            case ChatEventType.Knowledge:
+                // Sent once per call; a later frame would not replace the usage the model was handed.
+                if (f.Knowledge is null || _knowledge is not null)
+                {
+                    return false;
+                }
+                _knowledge = f.Knowledge.Frozen();
+                ev = new ChatEvent { Type = t, Knowledge = _knowledge };
                 return true;
             case ChatEventType.Metered:
                 if (f.Metered is null)
