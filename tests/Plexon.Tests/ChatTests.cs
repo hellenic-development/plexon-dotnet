@@ -281,6 +281,48 @@ public class ChatTests
         Assert.Equal(message, pe.Message);
     }
 
+    // A chat call by key that is not streamed and failed says on its failure body whether it was
+    // charged. The bodies are the server's bytes (server/internal/proxy/overflow.go, chargedFailure):
+    // true, false, and the member absent, which is what an older server sends and what the server
+    // sends when it cannot say. Absent reads as null, never as false.
+    [Theory]
+    [InlineData("""{"error":"processing_failed","message":"Plexon could not answer this request. Try again in a few minutes.","code":502,"charged":true}""", ErrorKey.ProcessingFailed, true)]
+    [InlineData("""{"error":"processing_failed","message":"Plexon could not answer this request. Try again in a few minutes.","code":502,"charged":false}""", ErrorKey.ProcessingFailed, false)]
+    [InlineData("""{"error":"processing_failed","message":"Plexon could not answer this request. Try again in a few minutes.","code":502}""", ErrorKey.ProcessingFailed, null)]
+    [InlineData("""{"error":"api_error_summarizer","message":"Plexon could not answer this request. Try again in a few minutes.","code":502,"charged":false}""", ErrorKey.SummarizerFailed, false)]
+    // A charged of the wrong type is read as absent, as every other member of the body is.
+    [InlineData("""{"error":"processing_failed","message":"Plexon could not answer this request. Try again in a few minutes.","code":502,"charged":"false"}""", ErrorKey.ProcessingFailed, null)]
+    public async Task Chat_FailureSaysWhetherItWasCharged(string body, string key, bool? charged)
+    {
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Json(502, body + "\n"));
+        using var c = fs.NewClient(CompanyKey);
+
+        var pe = await Assert.ThrowsAsync<PlexonException>(() => c.Account("a").ChatAsync(X()));
+        Assert.Equal(key, pe.Key);
+        Assert.Equal(502, pe.Status);
+        Assert.False(pe.InStream);
+        Assert.Equal("Plexon could not answer this request. Try again in a few minutes.", pe.Message);
+        Assert.Equal(charged, pe.Charged);
+    }
+
+    // The library reads charged wherever a body or a frame carries it, the error event of a stream
+    // included. The server puts none on a stream's error event today, so there it reads as null; a
+    // frame that did carry it would be shown as it is.
+    [Theory]
+    [InlineData("""data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","is_done":true,"charged":true}""", true)]
+    [InlineData("""data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","is_done":true}""", null)]
+    public async Task ChatStream_ErrorEventReadsCharged(string frame, bool? charged)
+    {
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Stream(frame));
+        using var c = fs.NewClient(CompanyKey);
+        var s = await ChatOnce(c);
+        var pe = await Assert.ThrowsAsync<PlexonException>(() => s.CollectAsync());
+        Assert.True(pe.InStream);
+        Assert.Equal(charged, pe.Charged);
+    }
+
     // Go's TestStreamLostConnectionIsACut, its chat half.
     [Fact]
     public async Task ChatStream_StreamLostConnectionIsACut()

@@ -319,6 +319,7 @@ public class PlexonException : Exception
         InStream = other.InStream;
         DocumentId = other.DocumentId;
         LimitName = other.LimitName;
+        Charged = other.Charged;
     }
 
     /// <summary>
@@ -389,6 +390,22 @@ public class PlexonException : Exception
     public string LimitName { get; init; } = "";
 
     /// <summary>
+    /// Says whether anything was charged for a failed call. The server sends it on the failure of a
+    /// chat or summary call made with a key that was not streamed and that reached the models. True:
+    /// something was charged, and the debit is in the account's history. False: nothing was. Null:
+    /// the server could not say, or the server is older than this member. Null is not false: a
+    /// failed call whose charge is unknown may have cost something. The server's own refusals of a
+    /// request before any model (a validation error, a credits refusal, a knowledge refusal, a model
+    /// that is not turned on) carry no member, and nothing was charged for them. The member is still
+    /// null there, never false. A credits refusal partway through a call has the same body, so a
+    /// missing member still means the server did not say, never that nothing was charged. The
+    /// library reads the member wherever a body or a stream frame carries it. The server puts none
+    /// on a stream's error event today, so it is null there. On a stream, a metered event before the
+    /// error event means a part of the failed call was charged; its absence proves nothing.
+    /// </summary>
+    public bool? Charged { get; init; }
+
+    /// <summary>
     /// A one line summary such as <c>plexon: credits_exhausted (402): ...</c>, for logs.
     /// </summary>
     public string Summary
@@ -423,8 +440,9 @@ public class PlexonException : Exception
     /// <summary>
     /// Whether the same call may succeed later without any change on your side. The library never
     /// retries by itself: a paid model call takes no idempotency key, so decide with what you know
-    /// about the call. An error that came before the stream opened made nothing and charged nothing.
-    /// A daily limit answers false: the call does succeed later, but only after
+    /// about the call. An error that came before the stream opened usually charged nothing. On a chat
+    /// call that was not streamed, <see cref="Charged"/> says whether it did, and null means the
+    /// server could not say. A daily limit answers false: the call does succeed later, but only after
     /// <see cref="ResetsAt"/>, which is hours away.
     /// </summary>
     public bool Retryable
@@ -792,6 +810,9 @@ internal static class PlexonErrors
         public string DocumentId = "";
         public string LimitName = "";
 
+        // Null when the body has no charged, or one that is not a boolean: unknown, never false.
+        public bool? Charged;
+
         /// <summary>Makes the exception, with this body's own fields beside the given ones.</summary>
         public PlexonException Build(int status, string key, string message, TimeSpan retryAfter, int rpcCode, bool inStream) => new(status, key, message)
         {
@@ -807,6 +828,7 @@ internal static class PlexonErrors
             CompanyLimit = CompanyLimit,
             DocumentId = DocumentId,
             LimitName = LimitName,
+            Charged = Charged,
         };
     }
 
@@ -871,6 +893,14 @@ internal static class PlexonErrors
                         break;
                     case "limit_name":
                         body.LimitName = Str(v, body.LimitName);
+                        break;
+                    case "charged":
+                        body.Charged = v.ValueKind switch
+                        {
+                            JsonValueKind.True => true,
+                            JsonValueKind.False => false,
+                            _ => body.Charged,
+                        };
                         break;
                 }
             }

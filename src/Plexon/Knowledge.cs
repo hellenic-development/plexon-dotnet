@@ -158,6 +158,18 @@ public sealed record KnowledgeDocument
     public int Passages { get; init; }
 
     /// <summary>
+    /// For a PDF, how many of its pages the server could not read. Those pages are stored with no
+    /// text, so a search never finds what they hold. 0 means every page was read. Null means the
+    /// server did not count: the file is not a PDF, the document failed, it came through
+    /// <see cref="PlexonClient.ImportOpenAiVectorStoreAsync"/>, or it was stored before the server counted
+    /// pages. Null is not zero. To get a count for a PDF stored before, delete it and upload it again;
+    /// the same bytes sent again answer <see cref="Unchanged"/> with no count.
+    /// </summary>
+    [JsonPropertyName("unread_pages")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? UnreadPages { get; init; }
+
+    /// <summary>
     /// The document's status: <see cref="KnowledgeDocumentStatus.Ready"/> or
     /// <see cref="KnowledgeDocumentStatus.Failed"/>. A failed document counts against your company's
     /// storage like a ready one until it is replaced or deleted.

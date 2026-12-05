@@ -774,6 +774,48 @@ public sealed class KnowledgeTests
         SameMembers(doc, PlexonJsonContext.Default.KnowledgeDocument, Parse(KnowledgeGolden("document_unchanged")));
     }
 
+    // A PDF the server read says how many of its pages it could not read. knowledge_document_pdf_unread_pages.json
+    // gives the number; knowledge_document.json, a Markdown file, has no member and gives null; a
+    // PDF whose every page was read gives 0, which is not null.
+    [Fact]
+    public async Task UploadUnreadPagesDecodes()
+    {
+        var golden = KnowledgeGolden("document_pdf_unread_pages");
+        var allRead = golden.Replace("\"unread_pages\": 2,", "\"unread_pages\": 0,", StringComparison.Ordinal);
+        Assert.NotEqual(golden, allRead);
+        using var fs = new FakeServer();
+        fs.On("POST " + KnowledgePath + "/stores/s1/documents",
+            FakeServer.Json(201, golden),
+            FakeServer.Json(201, KnowledgeGolden("document")),
+            FakeServer.Json(201, allRead));
+        using var c = fs.NewClient(CompanyKey);
+
+        var doc = await c.UploadKnowledgeDocumentAsync("s1", Upload("Fleet Manual.pdf"));
+        AssertSame(new KnowledgeDocument
+        {
+            Id = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f2a3b4c5d",
+            Name = "Fleet Manual.pdf",
+            MediaType = "application/pdf",
+            Sha256 = "5e4d3c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0a99887766554433221100f",
+            SourceBytes = 98304,
+            Passages = 64,
+            UnreadPages = 2,
+            Status = KnowledgeDocumentStatus.Ready,
+            CreatedAt = KayakUpdated,
+        }, doc, PlexonJsonContext.Default.KnowledgeDocument);
+        Assert.Equal(2, doc.UnreadPages);
+        SameMembers(doc, PlexonJsonContext.Default.KnowledgeDocument, Parse(golden));
+
+        doc = await c.UploadKnowledgeDocumentAsync("s1", Upload("Safety Rules.md"));
+        Assert.Null(doc.UnreadPages);
+        Assert.DoesNotContain("unread_pages", Wire(doc, PlexonJsonContext.Default.KnowledgeDocument).GetRawText(), StringComparison.Ordinal);
+
+        doc = await c.UploadKnowledgeDocumentAsync("s1", Upload("Fleet Manual.pdf"));
+        Assert.NotNull(doc.UnreadPages);
+        Assert.Equal(0, doc.UnreadPages);
+        Assert.Equal(0, Wire(doc, PlexonJsonContext.Default.KnowledgeDocument).GetProperty("unread_pages").GetInt32());
+    }
+
     private static async Task<Exception> UploadAnswer(Script answer)
     {
         using var fs = new FakeServer();
@@ -890,6 +932,8 @@ public sealed class KnowledgeTests
                 var t when t == typeof(int) => 7 + p.Name.Length,
                 var t when t == typeof(string) => "set " + p.Name,
                 var t when t == typeof(bool) => true,
+                // False, not true: it must differ from null, the value a new exception holds.
+                var t when t == typeof(bool?) => false,
                 var t when t == typeof(TimeSpan) => TimeSpan.FromSeconds(p.Name.Length),
                 var t when t == typeof(DateTimeOffset?) => new DateTimeOffset(2026, 12, 4, 10, 0, 0, TimeSpan.Zero),
                 var t => throw new InvalidOperationException($"PlexonException.{p.Name} is a {t.Name}: give this test a value for it"),
