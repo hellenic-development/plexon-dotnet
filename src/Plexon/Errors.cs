@@ -369,7 +369,8 @@ public class PlexonException : Exception
 
     /// <summary>
     /// True when the stream had opened before the failure. A paid call that failed this way may
-    /// still have been charged.
+    /// still have been charged; on a chat stream made with a key, <see cref="Charged"/> says whether
+    /// it was.
     /// </summary>
     public bool InStream { get; init; }
 
@@ -391,17 +392,22 @@ public class PlexonException : Exception
 
     /// <summary>
     /// Says whether anything was charged for a failed call. The server sends it on the failure of a
-    /// chat or summary call made with a key that was not streamed and that reached the models. True:
-    /// something was charged, and the debit is in the account's history. False: nothing was. Null:
-    /// the server could not say, or the server is older than this member. Null is not false: a
-    /// failed call whose charge is unknown may have cost something. The server's own refusals of a
-    /// request before any model (a validation error, a credits refusal, a knowledge refusal, a model
-    /// that is not turned on) carry no member, and nothing was charged for them. The member is still
-    /// null there, never false. A credits refusal partway through a call has the same body, so a
-    /// missing member still means the server did not say, never that nothing was charged. The
-    /// library reads the member wherever a body or a stream frame carries it. The server puts none
-    /// on a stream's error event today, so it is null there. On a stream, a metered event before the
-    /// error event means a part of the failed call was charged; its absence proves nothing.
+    /// chat or summary call made with a key that reached the models: on the failure body of a call
+    /// that was not streamed, and on the error event of a chat stream alike. True: part of the failed
+    /// call was charged, and the debit is in the account's history. On a stream, the metered event
+    /// before the error event, when one came, gives what the part the last model had begun cost. An
+    /// earlier step of the same turn, such as a web search step, can be charged with no metered event
+    /// at all, so the account's history holds the whole charge. False: nothing was charged, so
+    /// sending the turn again is paid once.
+    /// Null: the server could not say, or it is older than this member, or a Plexon update cut the
+    /// stream (<see cref="ErrorKey.ServerRestarting"/>, whose event never carries the member). Null is
+    /// not false: a failed call whose charge is unknown may have cost something, so look for the
+    /// debit in the account's history. The server's own refusals of a request before any model (a
+    /// validation error, a credits refusal, a knowledge refusal, a model that is not turned on) carry
+    /// no member, and nothing was charged for them. The member is still null there, never false. A
+    /// credits refusal partway through a call carries the member when the server can say. When it
+    /// cannot, it has none, like the refusal before any model, so a missing member never means that
+    /// nothing was charged. The picture, clip, speech and song streams never carry it.
     /// </summary>
     public bool? Charged { get; init; }
 
@@ -441,8 +447,8 @@ public class PlexonException : Exception
     /// Whether the same call may succeed later without any change on your side. The library never
     /// retries by itself: a paid model call takes no idempotency key, so decide with what you know
     /// about the call. An error that came before the stream opened usually charged nothing. On a chat
-    /// call that was not streamed, <see cref="Charged"/> says whether it did, and null means the
-    /// server could not say. A daily limit answers false: the call does succeed later, but only after
+    /// call made with a key, streamed or not, <see cref="Charged"/> says whether it did, and null means
+    /// the server could not say. A daily limit answers false: the call does succeed later, but only after
     /// <see cref="ResetsAt"/>, which is hours away.
     /// </summary>
     public bool Retryable

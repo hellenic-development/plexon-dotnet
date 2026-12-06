@@ -306,21 +306,42 @@ public class ChatTests
         Assert.Equal(charged, pe.Charged);
     }
 
-    // The library reads charged wherever a body or a frame carries it, the error event of a stream
-    // included. The server puts none on a stream's error event today, so there it reads as null; a
-    // frame that did carry it would be shown as it is.
+    // A chat stream by key that failed says on its error event whether it was charged. The frames are
+    // the server's bytes, the member written just before is_done: true, false (with a status, and
+    // without one, as for a reply that was the text of a tool call), and the member absent. Absent is
+    // what the server_restarting event of a stream a Plexon update cut sends, what an older server
+    // sends, and what the server sends when a debit's write did not come back clean. Absent reads as
+    // null, never as false. Each frame is read both ways: through CollectAsync and the event loop.
     [Theory]
-    [InlineData("""data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","is_done":true,"charged":true}""", true)]
-    [InlineData("""data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","is_done":true}""", null)]
-    public async Task ChatStream_ErrorEventReadsCharged(string frame, bool? charged)
+    [InlineData("""data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","status":502,"charged":true,"is_done":true}""", "processing_failed", 502, true)]
+    [InlineData("""data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","charged":false,"is_done":true}""", "processing_failed", 0, false)]
+    [InlineData("""data:{"type":"error","error":"The model refused this request as it was sent. Change what you sent and try again.","kind":"provider_rejected","status":400,"charged":false,"is_done":true}""", "provider_rejected", 400, false)]
+    [InlineData("""data:{"type":"error","error":"Plexon is updating. Try again in a moment.","kind":"server_restarting","status":503,"is_done":true}""", "server_restarting", 503, null)]
+    [InlineData("""data:{"type":"error","error":"Plexon could not answer this request. Try again in a few minutes.","kind":"processing_failed","is_done":true}""", "processing_failed", 0, null)]
+    public async Task ChatStream_ErrorEventReadsCharged(string frame, string kind, int status, bool? charged)
     {
-        using var fs = new FakeServer();
-        fs.On(Route, FakeServer.Stream(frame));
-        using var c = fs.NewClient(CompanyKey);
-        var s = await ChatOnce(c);
-        var pe = await Assert.ThrowsAsync<PlexonException>(() => s.CollectAsync());
-        Assert.True(pe.InStream);
-        Assert.Equal(charged, pe.Charged);
+        foreach (var collect in new[] { true, false })
+        {
+            using var fs = new FakeServer();
+            fs.On(Route, FakeServer.Stream(frame));
+            using var c = fs.NewClient(CompanyKey);
+            var s = await ChatOnce(c);
+            var pe = await Assert.ThrowsAsync<PlexonException>(async () =>
+            {
+                if (collect)
+                {
+                    await s.CollectAsync();
+                    return;
+                }
+                await foreach (var _ in s)
+                {
+                }
+            });
+            Assert.True(pe.InStream);
+            Assert.Equal(kind, pe.Key);
+            Assert.Equal(status, pe.Status);
+            Assert.Equal(charged, pe.Charged);
+        }
     }
 
     // Go's TestStreamLostConnectionIsACut, its chat half.
