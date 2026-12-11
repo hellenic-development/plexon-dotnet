@@ -113,7 +113,7 @@ public class ChatKnowledgeTests
     }
 
     // Go's TestChatKnowledgeRequestMatchesTheGolden: the body for an ask beside tools and a response
-    // format, knowledge after mcp_tools, response_format last.
+    // format with the format delivery, knowledge after mcp_tools, response_format last.
     [Fact]
     public async Task ChatKnowledge_RequestMatchesTheGolden()
     {
@@ -140,7 +140,7 @@ public class ChatKnowledgeTests
                 MaxResults = 6,
                 MaxChars = 6000,
             },
-            ResponseFormat = ResponseFormat.JsonSchema("answer", Json("""{"type":"object","properties":{"open":{"type":"boolean"},"hours":{"type":"string"}},"required":["open"]}""")),
+            ResponseFormat = ResponseFormat.JsonSchema("answer", Json("""{"type":"object","properties":{"open":{"type":"boolean"},"hours":{"type":"string"}},"required":["open"]}"""), delivery: Delivery.Format),
         });
         Assert.Equal(Compact(Testdata("chat_knowledge_request.json")), fs.Last().BodyText);
     }

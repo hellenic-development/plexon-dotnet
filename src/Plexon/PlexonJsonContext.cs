@@ -101,14 +101,98 @@ internal sealed partial class PlexonJsonContext : JsonSerializerContext
 {
 }
 
+/// <summary>
+/// Escapes a string the way Go's encoding/json does, so a request body is the Go library's byte for
+/// byte: <c>"</c> and <c>\</c> with a backslash; <c>\b</c>, <c>\f</c>, <c>\n</c>, <c>\r</c>, <c>\t</c>
+/// short; every other control character, <c>&lt;</c>, <c>&gt;</c>, <c>&amp;</c>, U+2028 and U+2029 as
+/// <c>\u00xx</c> with lower-case hex; everything else (Greek, an emoji, DEL) as UTF-8.
+/// .NET's own encoders differ: the default writes upper-case hex and escapes all non-ASCII, and the
+/// relaxed one leaves <c>&lt;</c>, <c>&gt;</c>, <c>&amp;</c> as they are and still escapes characters
+/// outside the Basic Multilingual Plane.
+/// </summary>
+internal sealed class GoJsonEncoder : JavaScriptEncoder
+{
+    internal static readonly GoJsonEncoder Instance = new();
+
+    private GoJsonEncoder()
+    {
+    }
+
+    /// <summary><c>\u2028</c> is the longest escape: six characters for one.</summary>
+    public override int MaxOutputCharactersPerInputCharacter => 6;
+
+    public override bool WillEncode(int unicodeScalar) =>
+        unicodeScalar < 0x20 || unicodeScalar is '"' or '\\' or '<' or '>' or '&' or 0x2028 or 0x2029;
+
+    public override unsafe int FindFirstCharacterToEncode(char* text, int textLength)
+    {
+        var s = new ReadOnlySpan<char>(text, textLength);
+        for (var i = 0; i < s.Length; i++)
+        {
+            var c = s[i];
+            if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+            {
+                i++;
+                continue;
+            }
+            // A lone surrogate is handed to the encoder, as the built-in encoders do.
+            if (char.IsSurrogate(c) || WillEncode(c))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public override unsafe bool TryEncodeUnicodeScalar(int unicodeScalar, char* buffer, int bufferLength, out int numberOfCharactersWritten)
+    {
+        var dest = new Span<char>(buffer, bufferLength);
+        ReadOnlySpan<char> text = unicodeScalar switch
+        {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\b' => "\\b",
+            '\f' => "\\f",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            _ => default,
+        };
+        if (text.IsEmpty && WillEncode(unicodeScalar))
+        {
+            const string hex = "0123456789abcdef";
+            Span<char> u = ['\\', 'u', hex[(unicodeScalar >> 12) & 0xF], hex[(unicodeScalar >> 8) & 0xF], hex[(unicodeScalar >> 4) & 0xF], hex[unicodeScalar & 0xF]];
+            return Write(u, dest, out numberOfCharactersWritten);
+        }
+        if (text.IsEmpty)
+        {
+            Span<char> raw = stackalloc char[2];
+            var n = new Rune(unicodeScalar).EncodeToUtf16(raw);
+            return Write(raw[..n], dest, out numberOfCharactersWritten);
+        }
+        return Write(text, dest, out numberOfCharactersWritten);
+    }
+
+    private static bool Write(ReadOnlySpan<char> text, Span<char> dest, out int written)
+    {
+        if (!text.TryCopyTo(dest))
+        {
+            written = 0;
+            return false;
+        }
+        written = text.Length;
+        return true;
+    }
+}
+
 /// <summary>Writes request bodies the way the Go library does.</summary>
 internal static class PlexonJson
 {
     private static readonly JsonWriterOptions WireWriter = new()
     {
-        // Quotes as \" and other text as UTF-8, as Go writes them, not as " and \uXXXX: a
-        // Greek prompt stays a third of the size. The body goes to the API, never into HTML.
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        // Every string escaped as Go's encoding/json escapes it (GoJsonEncoder), so a body is the
+        // Go library's byte for byte: a Greek prompt stays UTF-8 and a third of the size.
+        Encoder = GoJsonEncoder.Instance,
     };
 
     /// <summary>Serialises a value to UTF-8 JSON for the wire.</summary>

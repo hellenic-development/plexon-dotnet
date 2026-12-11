@@ -46,7 +46,7 @@ internal sealed class SchemaRefusedException(string text) : Exception(text)
 /// A compiled JSON Schema. It is never changed after <see cref="Compile"/> returns, so one value
 /// serves any number of concurrent checks.
 /// </summary>
-internal sealed class CompiledSchema
+internal sealed partial class CompiledSchema
 {
     /// <summary>Where the check stops counting.</summary>
     internal const int MaxProblems = 10;
@@ -1070,7 +1070,7 @@ internal static class JsonValue
     /// Reads a string or a member name. An escape is undone the way Go's encoding/json undoes it,
     /// so a lone surrogate escape (<c>"\ud800"</c>) becomes U+FFFD instead of failing.
     /// </summary>
-    private static string ReadString(ref Utf8JsonReader reader)
+    internal static string ReadString(ref Utf8JsonReader reader)
     {
         // The reader runs over one array, so the value is always one span.
         var raw = Encoding.UTF8.GetString(reader.ValueSpan);

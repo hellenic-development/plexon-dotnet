@@ -963,7 +963,8 @@ public class ChatTests
         using var fs = new FakeServer();
         fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{\"ok\":true}"}"""));
         using var c = fs.NewClient(CompanyKey);
-        var resp = await c.Account("a").ChatAsync(new ChatRequest { Messages = [Message.UserText("x")], ResponseFormat = ResponseFormat.JsonSchema("answer", OkSchema()) });
+        // The format delivery: the default sends the schema as the answer tool.
+        var resp = await c.Account("a").ChatAsync(new ChatRequest { Messages = [Message.UserText("x")], ResponseFormat = ResponseFormat.JsonSchema("answer", OkSchema(), delivery: Delivery.Format) });
         Assert.Equal("""{"ok":true}""", resp.Response);
         Assert.Equal("""{"flags":{"mode":"ask"},"messages":[{"role":"user","content":"x"}],"provider":{"name":"plexon","model":"plexon-1.0"},"response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"strict":true}}}""", fs.Last().BodyText);
     }
@@ -974,7 +975,7 @@ public class ChatTests
         using var fs = new FakeServer();
         fs.On(Route, FakeServer.Json(200, """{"success":true,"response":"{\"ok\":true}"}"""));
         using var c = fs.NewClient(CompanyKey);
-        var rf = ResponseFormat.JsonSchema("answer", OkSchema(), strict: false);
+        var rf = ResponseFormat.JsonSchema("answer", OkSchema(), strict: false, delivery: Delivery.Format);
         Assert.Equal("json_schema", rf.Type);
         Assert.Equal("answer", rf.Name);
         Assert.False(rf.Strict);
@@ -1003,7 +1004,7 @@ public class ChatTests
         {
             Messages = [Message.UserText("x")],
             Tools = [new Tool { Name = "get_weather", Description = "The weather in a city.", InputSchema = Json("""{"type":"object"}""") }],
-            ResponseFormat = ResponseFormat.JsonSchema("answer", OkSchema()),
+            ResponseFormat = ResponseFormat.JsonSchema("answer", OkSchema(), delivery: Delivery.Format),
         });
         Assert.Equal("""{"flags":{"mode":"ask"},"messages":[{"role":"user","content":"x"}],"provider":{"name":"plexon","model":"plexon-1.0"},"mcp_tools":[{"name":"get_weather","description":"The weather in a city.","inputSchema":{"type":"object"}}],"response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"strict":true}}}""", fs.Last().BodyText);
     }
@@ -1060,7 +1061,7 @@ public class ChatTests
             rf = ResponseFormat.JsonSchema("answer", doc.RootElement);
         }
         await c.Account("a").ChatAsync(new ChatRequest { Messages = [Message.UserText("x")], ResponseFormat = rf });
-        Assert.Contains("""{"name":"answer","schema":{"type":"object"},"strict":true}""", fs.Last().BodyText, StringComparison.Ordinal);
+        Assert.Contains("""{"name":"submit_answer","description":"Submits your final answer. Call it once, with the whole answer as its arguments.","inputSchema":{"type":"object"}}""", fs.Last().BodyText, StringComparison.Ordinal);
     }
 
     [Fact]

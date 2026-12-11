@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,13 +9,21 @@ namespace Plexon;
 /// <summary>The kind of a <see cref="ChatEvent"/>. Events of a kind the library does not know are dropped.</summary>
 public enum ChatEventType
 {
-    /// <summary>The next piece of the reply, in <see cref="ChatEvent.Text"/>.</summary>
+    /// <summary>
+    /// The next piece of the reply, in <see cref="ChatEvent.Text"/>. With the answer tool
+    /// (<see cref="ResponseFormat.Delivery"/>) the pieces are the answer call's arguments as they are
+    /// written, and text the model writes comes in one piece at the end; so does an answer sent inside
+    /// the <c>answer</c> wrapper.
+    /// </summary>
     Content,
 
     /// <summary>The next piece of the model's reasoning, in <see cref="ChatEvent.Text"/>.</summary>
     Reasoning,
 
-    /// <summary>A piece of a tool call, in <see cref="ChatEvent.ToolCall"/>.</summary>
+    /// <summary>
+    /// A piece of a tool call, in <see cref="ChatEvent.ToolCall"/>. Never one of the answer tool's
+    /// (<see cref="ResponseFormat.AnswerToolName"/>).
+    /// </summary>
     ToolCall,
 
     /// <summary>
@@ -193,20 +202,54 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     private bool _started;
     private bool _trimLead;
 
-    // _format is the request's response format, null when it had none. _raw gathers the reply
-    // exactly as it arrived, marker included, only when there is a format: CollectAsync reads the
-    // document from it, so one marker is cut and never two.
-    private readonly ResponseFormat? _format;
+    // _answer is what the request's response format asks of the read, null when it had none. _raw
+    // gathers the reply's text exactly as it arrived, marker included, only when a format was sent:
+    // CollectAsync reads the document from it, so one marker is cut and never two. With the tool
+    // delivery _raw is also the content held back from the events.
+    private readonly AnswerSpec? _answer;
     private readonly StringBuilder? _raw;
 
-    internal ChatStream(StreamOpening opening, ResponseFormat? format = null)
+    // The tool delivery only: the first answer call with its arguments gathered so far (never in
+    // _calls), the ids of later answer calls, the call a piece with no id joins, and whether a tool
+    // of the caller's was called.
+    private PendingCall? _ansCall;
+    private List<string>? _laterAnswers;
+    private OpenCall _open;
+    private bool _callerCalled;
+
+    // The first CollectAsync's verdict: every later one answers it again and sends nothing.
+    private ChatResponse? _collected;
+    private ExceptionDispatchInfo? _collectFailed;
+
+    // The account that sends CollectAsync's repair calls and the request they are built from, its
+    // own copy, taken when the stream opened. Null when the request asked for no repair call.
+    private readonly (Account Account, ChatRequest Request)? _repair;
+
+    internal ChatStream(StreamOpening opening, AnswerSpec? answer = null, (Account Account, ChatRequest Request)? repair = null)
         : base(opening)
     {
         Decode = DecodeEvent;
         AtEnd = Flush;
-        _format = format;
-        _raw = format is null ? null : new StringBuilder();
+        _answer = answer;
+        _raw = answer is null ? null : new StringBuilder();
+        _repair = repair;
     }
+
+    /// <summary>The call a streamed tool call piece with no id joins.</summary>
+    private enum OpenCall
+    {
+        None,
+        Caller,
+
+        /// <summary>The first answer call.</summary>
+        Answer,
+
+        /// <summary>An answer call after the first, discarded.</summary>
+        LaterAnswer,
+    }
+
+    /// <summary>A stream whose request sent the answer tool.</summary>
+    private bool ToolDelivery => _answer is { Tool: true };
 
     /// <summary>
     /// Answers what the stream has gathered so far: the reply, the tool calls rebuilt from their
@@ -218,18 +261,29 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     /// <para>
     /// The reply is the text as it arrived, with only the end-of-answer marker cut, even on a turn
     /// with a <see cref="ChatRequest.ResponseFormat"/>: it does not take off a code fence and does
-    /// not check the document. <see cref="CollectAsync"/> does, and its verdict is the one to trust:
-    /// <see cref="ChatResponse.CheckFormat"/> on what this method answers reads the text again, after
-    /// the marker was already cut.
+    /// not check the document. With the answer tool it is the answer call's arguments gathered so far
+    /// when that call is the only one, still inside the wrapper when the request sent one, and the
+    /// held text otherwise; the answer call is never in its <see cref="ChatResponse.ToolCalls"/>.
+    /// <see cref="CollectAsync"/> reads and checks once the whole answer arrived, and its verdict is
+    /// the one to trust: <see cref="ChatResponse.CheckFormat"/> on what this method answers reads the
+    /// text again, after the marker was already cut.
     /// </para>
     /// </summary>
     public ChatResponse GetResponse()
     {
-        var text = _text.ToString();
-        if (!_started)
+        string text;
+        if (ToolDelivery)
+        {
+            text = ToolResponseText();
+        }
+        else if (!_started)
         {
             // Only a prefix of the marker ever arrived: it was the whole reply.
-            text = ChatResponse.StripFinal(text);
+            text = ChatResponse.StripFinal(_text.ToString());
+        }
+        else
+        {
+            text = _text.ToString();
         }
         return new ChatResponse
         {
@@ -255,22 +309,51 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     /// <see cref="GetResponse"/> still answers the part that arrived.
     /// <para>
     /// On a turn with a <see cref="ChatRequest.ResponseFormat"/> that ended well, it reads the
-    /// document out of the reply (marker and one code fence taken off) and, unless
-    /// <see cref="ResponseFormat.SkipCheck"/> is set, checks it, as <see cref="Account.ChatAsync"/>
-    /// does. After a stream that failed, the failure is thrown and nothing is checked. After a stream
-    /// that was closed before the whole answer arrived (a loop left early, or the stream disposed), it answers what
-    /// <see cref="GetResponse"/> answers, neither read nor checked. A turn the server answered as
-    /// one body is whole before the first event, so it is read and checked even after a loop left
-    /// early.
+    /// gathered reply exactly as <see cref="Account.ChatAsync"/> reads a whole one (marker and one
+    /// code fence taken off, the answer call's arguments as the answer) and, unless
+    /// <see cref="ResponseFormat.SkipCheck"/> is set, checks it, mends included
+    /// (<see cref="ChatResponse.Mends"/>), and sends the repair calls
+    /// <see cref="ChatRequest.MaxRepairCalls"/> asks for as plain calls, not streams, built from the
+    /// request as it was when <see cref="Account.ChatStreamAsync"/> was called. After a stream that failed, the failure is thrown and
+    /// nothing is checked or repaired. After a stream that was closed before the whole answer arrived (a loop
+    /// left early, or the stream disposed), it answers what <see cref="GetResponse"/> answers,
+    /// neither read nor checked. A turn the server answered as one body is whole before the first
+    /// event, so it is read and checked even after a loop left early.
+    /// </para>
+    /// <para>
+    /// The first call is the verdict. A later call answers the same response again, or throws the
+    /// same exception again, and sends nothing: no repair call is sent twice.
     /// </para>
     /// </summary>
-    /// <param name="cancellationToken">Cancels the reads; the stream is then gone.</param>
+    /// <param name="cancellationToken">
+    /// Cancels the reads (the stream is then gone) and the repair calls. A repair call cancelled by
+    /// it throws <see cref="PlexonRepairFailedException"/>.
+    /// </param>
+    /// <exception cref="PlexonRepairFailedException">A repair call failed; see <see cref="Account.ChatAsync"/>.</exception>
     /// <exception cref="PlexonSchemaMismatchException">
     /// The answer does not match the format's schema. The call was served and charged, so the
     /// exception's <see cref="PlexonSchemaMismatchException.Response"/> holds the answer, its usage and
     /// its charge.
     /// </exception>
     public async Task<ChatResponse> CollectAsync(CancellationToken cancellationToken = default)
+    {
+        if (_collected is null && _collectFailed is null)
+        {
+            try
+            {
+                _collected = await CollectOnceAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                _collectFailed = ExceptionDispatchInfo.Capture(e);
+            }
+        }
+        _collectFailed?.Throw();
+        return _collected!;
+    }
+
+    /// <summary>The first <see cref="CollectAsync"/>.</summary>
+    private async Task<ChatResponse> CollectOnceAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -283,17 +366,38 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
             await DisposeAsync().ConfigureAwait(false);
         }
         var resp = GetResponse();
-        if (_format is null || !Complete)
+        if (_answer is null || !Complete)
         {
             // No format, or a stream closed before its end: the part that arrived, as it is.
             return resp;
         }
-        resp = resp with { Response = SchemaDocument.Read(_raw!.ToString()), DocumentRead = true };
-        if (!_format.SkipCheck)
+        if (_repair is not { } repair)
         {
-            resp.CheckAgainst(_format.Compiled());
+            return AnswerSpec.Read(_answer, Gathered(resp));
         }
-        return resp;
+        try
+        {
+            return AnswerSpec.Read(_answer, Gathered(resp));
+        }
+        catch (PlexonSchemaMismatchException miss)
+        {
+            // Plain calls, not streams, under the request's count.
+            return await repair.Account.RepairAsync(repair.Request, miss, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The reply a stream that ended well gathered, as received, for the read: the text with its
+    /// marker, every tool call of the caller's and, with the tool delivery, the first answer call.
+    /// </summary>
+    private ChatResponse Gathered(ChatResponse resp)
+    {
+        var calls = resp.ToolCalls;
+        if (ToolDelivery && _ansCall is not null)
+        {
+            calls = [.. calls ?? [], _ansCall.ToToolCall()];
+        }
+        return resp with { Response = _raw!.ToString(), ToolCalls = calls };
     }
 
     /// <summary>
@@ -318,15 +422,23 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
             throw new JsonException("plexon: decode chat answer: the answer is null");
         }
         _raw?.Append(whole.Response);
-        var reply = ChatResponse.StripFinal(whole.Response);
+        string reply;
+        if (ToolDelivery)
+        {
+            reply = WholeTool(whole);
+        }
+        else
+        {
+            reply = ChatResponse.StripFinal(whole.Response);
+            _text.Append(reply);
+            foreach (var tc in whole.ToolCalls ?? [])
+            {
+                _calls.Add(new PendingCall(tc.Id, tc.Type, tc.Function.Name, tc.Function.Arguments));
+            }
+        }
         _success = whole.Success;
-        _text.Append(reply);
         _reason.Append(whole.Reasoning);
         _started = true;
-        foreach (var tc in whole.ToolCalls ?? [])
-        {
-            _calls.Add(new PendingCall(tc.Id, tc.Type, tc.Function.Name, tc.Function.Arguments));
-        }
         _usage = whole.Usage;
         _metered = whole.Metered;
         _reasoningItems = whole.ReasoningItems;
@@ -380,6 +492,12 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
         switch (t)
         {
             case ChatEventType.Content:
+                if (ToolDelivery)
+                {
+                    // Held back to the end: see FlushTool.
+                    _raw!.Append(f.Content);
+                    return false;
+                }
                 return Content(f.Content ?? "", out ev);
             case ChatEventType.Reasoning:
                 {
@@ -395,6 +513,10 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
             case ChatEventType.ToolCall:
                 {
                     var piece = new ToolCallPiece { Id = f.ToolId ?? "", Name = f.Name ?? "", Args = f.Args ?? "" };
+                    if (ToolDelivery)
+                    {
+                        return DecodeToolPiece(piece, out ev);
+                    }
                     AddToolPiece(piece);
                     ev = new ChatEvent { Type = t, ToolCall = piece };
                     return true;
@@ -504,10 +626,15 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
 
     /// <summary>
     /// Runs when the stream ends well. A short reply that looks like the start of the marker was
-    /// held back and is the whole reply: emit it now.
+    /// held back and is the whole reply: emit it now. With the tool delivery, <see cref="FlushTool"/>
+    /// decides.
     /// </summary>
     private bool Flush([MaybeNullWhen(false)] out ChatEvent ev)
     {
+        if (ToolDelivery)
+        {
+            return FlushTool(out ev);
+        }
         ev = null;
         if (_started)
         {
@@ -523,6 +650,131 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
         _text.Append(text);
         ev = new ChatEvent { Type = ChatEventType.Content, Text = text };
         return true;
+    }
+
+    /// <summary>
+    /// Routes one tool call piece of a stream sent with the answer tool. A piece is the answer call's
+    /// when it is named <see cref="ResponseFormat.AnswerToolName"/>, or has no id while an answer call
+    /// is open. The first answer call is gathered apart and its pieces are the stream's text, unless
+    /// the request sent the wrapper (the pieces would be the wrapper's) or a tool of the caller's was
+    /// already called (the reply is that call, and the answer will be dropped). Later answer calls are
+    /// discarded. Every other piece is the caller's.
+    /// </summary>
+    private bool DecodeToolPiece(ToolCallPiece piece, [MaybeNullWhen(false)] out ChatEvent ev)
+    {
+        ev = null;
+        var (id, name) = (piece.Id, piece.Name);
+        var isAnswer = name == ResponseFormat.AnswerToolName;
+        var answerOpen = _open is OpenCall.Answer or OpenCall.LaterAnswer;
+        var which = OpenCall.Caller;
+        if (id.Length > 0 && _ansCall is not null && id == _ansCall.Id)
+        {
+            which = OpenCall.Answer;
+        }
+        else if (id.Length > 0 && _laterAnswers is not null && _laterAnswers.Contains(id))
+        {
+            which = OpenCall.LaterAnswer;
+        }
+        else if (isAnswer && id.Length == 0 && answerOpen)
+        {
+            which = _open;
+        }
+        else if (isAnswer && _ansCall is null)
+        {
+            _ansCall = new PendingCall(id, "function", name, "");
+            which = OpenCall.Answer;
+        }
+        else if (isAnswer)
+        {
+            (_laterAnswers ??= []).Add(id);
+            which = OpenCall.LaterAnswer;
+        }
+        else if (id.Length == 0 && answerOpen)
+        {
+            which = _open;
+        }
+        _open = which;
+        switch (which)
+        {
+            case OpenCall.Answer:
+                _ansCall!.Args.Append(piece.Args);
+                if (_answer!.Wrapped || _callerCalled || piece.Args.Length == 0)
+                {
+                    return false;
+                }
+                ev = new ChatEvent { Type = ChatEventType.Content, Text = piece.Args };
+                return true;
+            case OpenCall.LaterAnswer:
+                return false;
+        }
+        _callerCalled = true;
+        AddToolPiece(piece);
+        ev = new ChatEvent { Type = ChatEventType.ToolCall, ToolCall = piece };
+        return true;
+    }
+
+    /// <summary>
+    /// Runs when a stream sent with the answer tool ends well. The content was held back, since
+    /// beside a forced <c>tool_choice</c> it is a preamble and not the answer: it is delivered now
+    /// when the reply called a tool of the caller's or made no call. An answer call was delivered as
+    /// it came, except inside the wrapper, whose answer is delivered now.
+    /// </summary>
+    private bool FlushTool([MaybeNullWhen(false)] out ChatEvent ev)
+    {
+        ev = null;
+        var text = "";
+        if (_callerCalled || _ansCall is null)
+        {
+            text = ChatResponse.StripFinal(_raw!.ToString());
+        }
+        else if (_answer!.Wrapped)
+        {
+            text = _answer.AnswerText(_ansCall.Args.ToString()).Document;
+        }
+        if (text.Length == 0)
+        {
+            return false;
+        }
+        ev = new ChatEvent { Type = ChatEventType.Content, Text = text };
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="GetResponse"/>'s text on a stream sent with the answer tool: the answer call's
+    /// arguments gathered so far when it is the only call, the held text otherwise. Neither is read,
+    /// unwrapped or checked.
+    /// </summary>
+    private string ToolResponseText() =>
+        _ansCall is not null && !_callerCalled ? _ansCall.Args.ToString() : ChatResponse.StripFinal(_raw!.ToString());
+
+    /// <summary>
+    /// Takes in a stream request answered as one whole body when the request sent the answer tool:
+    /// the reply is split as the read splits it, and the text the caller's events carry is the
+    /// answer the read finds, before the check.
+    /// </summary>
+    private string WholeTool(ChatResponse whole)
+    {
+        foreach (var c in whole.ToolCalls ?? [])
+        {
+            if (c.Function.Name != ResponseFormat.AnswerToolName)
+            {
+                _calls.Add(new PendingCall(c.Id, c.Type, c.Function.Name, c.Function.Arguments));
+            }
+            else
+            {
+                _ansCall ??= new PendingCall(c.Id, c.Type, c.Function.Name, c.Function.Arguments);
+            }
+        }
+        _callerCalled = _calls.Count > 0;
+        if (_callerCalled)
+        {
+            return ChatResponse.StripFinal(whole.Response);
+        }
+        if (_ansCall is not null)
+        {
+            return _answer!.AnswerText(_ansCall.Args.ToString()).Document;
+        }
+        return SchemaDocument.Read(whole.Response);
     }
 
     /// <summary>

@@ -248,10 +248,60 @@ internal static class ReadmeSamples
             {
                 Console.Error.WriteLine($"schema: {p}"); // e.g. (root): missing required property "eta_days"
             }
-            // One more try is a second charged call. Your choice.
-            resp = await account.ChatAsync(e.BuildRepairRequest(request), ct);
+            throw;
         }
         var status = resp.Deserialize(MyContext.Default.OrderStatus);
+    }
+
+    private static void ChoosingTheDelivery(JsonElement schema)
+    {
+        var everyCallAsFormat = ResponseFormat.JsonSchema("order_status", schema, delivery: Delivery.Format); // response_format on every call
+        var everyCallAsTool = ResponseFormat.JsonSchema("order_status", schema, delivery: Delivery.Tool); // the answer tool on every call
+    }
+
+    private static void TheMends(ChatResponse resp)
+    {
+        foreach (var m in resp.Mends) // empty when nothing was mended
+        {
+            Console.WriteLine($"mended: {m.Kind}, {m.Count} places"); // MendKind.Edges, MendKind.NullStrings
+        }
+    }
+
+    private static async Task RepairCalls(Account account, Conversation conversation, ResponseFormat format, CancellationToken ct)
+    {
+        var request = new ChatRequest { Messages = conversation.GetMessages(), ResponseFormat = format, MaxRepairCalls = 2 };
+        try
+        {
+            var resp = await account.ChatAsync(request, ct);
+            var credits = resp.Metered?.Credits ?? 0;
+            foreach (var a in resp.Repairs) // oldest first
+            {
+                credits += a.Response.Metered?.Credits ?? 0;
+                Console.Error.WriteLine($"missed: {string.Join("; ", a.Problems)}");
+            }
+            Console.WriteLine($"{resp.Repairs.Count + 1} calls, {credits:0.####} credits");
+        }
+        catch (PlexonSchemaMismatchException e)
+        {
+            // still a miss after every repair call: e.Response is the last answer, e.Response.Repairs the earlier ones
+        }
+        catch (PlexonRepairFailedException e)
+        {
+            // a repair call failed (e.InnerException): e.Response is the last answer served
+        }
+    }
+
+    private static async Task AnAnswerOnAStream(Account account, ChatRequest request, CancellationToken ct)
+    {
+        await using var stream = await account.ChatStreamAsync(request, ct);
+        await foreach (var ev in stream.WithCancellation(ct))
+        {
+            if (ev.Type == ChatEventType.Content)
+            {
+                Console.Write(ev.Text); // the document as it is written, not yet checked
+            }
+        }
+        var resp = await stream.CollectAsync(ct); // read, mended, checked, repaired
     }
 
     private static ChatRequest NoToolThisTurn(Tool tool) => new()

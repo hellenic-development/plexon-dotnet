@@ -70,7 +70,7 @@ public class ChatSchemaTests
         return [.. lines];
     }
 
-    private static ResponseFormat OrderFormat(bool skipCheck = false) => ResponseFormat.JsonSchema("order_status", OrderSchema, skipCheck: skipCheck);
+    private static ResponseFormat OrderFormat(bool skipCheck = false, Delivery delivery = Delivery.Auto) => ResponseFormat.JsonSchema("order_status", OrderSchema, skipCheck: skipCheck, delivery: delivery);
 
     private static ChatRequest OrderRequest(ResponseFormat? f) => new() { Messages = [Message.UserText("Where is order 77?")], ResponseFormat = f };
 
@@ -170,7 +170,8 @@ public class ChatSchemaTests
         using var fs = new FakeServer();
         fs.On(Route, FakeServer.Json(200, PlainAnswer("""{"code":"lower"}""")));
         using var c = fs.NewClient(CompanyKey);
-        var f = ResponseFormat.JsonSchema("answer", PatternSchema, skipCheck: true);
+        // The format delivery: the default sends the schema as the answer tool.
+        var f = ResponseFormat.JsonSchema("answer", PatternSchema, skipCheck: true, delivery: Delivery.Format);
         Assert.True(f.SkipCheck);
         Assert.False(OrderFormat().SkipCheck);
         var resp = await c.Account("a").ChatAsync(new ChatRequest { Messages = [Message.UserText("x")], ResponseFormat = f });
@@ -271,23 +272,33 @@ public class ChatSchemaTests
 
     // ChatAsync and CollectAsync read the answer once: a second marker, or a marker inside a fence,
     // stays in the document, which then is not a JSON document. GetDocument, Deserialize and
-    // CheckFormat on that response do not read it a second time.
+    // CheckFormat on that response do not read it a second time. With SkipCheck that is what the
+    // caller gets; with the check on, Plan 83's edges mend takes the document out of the text
+    // around it (the marker left in is text before the document, contract A6).
     [Theory]
     [InlineData("<final>true</final><final>false</final>{\"status\":\"s\",\"eta_days\":1}", "<final>false</final>{\"status\":\"s\",\"eta_days\":1}")]
     [InlineData("```json\n<final>true</final>{\"status\":\"s\",\"eta_days\":1}\n```", "<final>true</final>{\"status\":\"s\",\"eta_days\":1}")]
-    public Task Chat_ReadsTheAnswerOnce(string text, string response)
+    public async Task Chat_ReadsTheAnswerOnce(string text, string response)
     {
         var f = OrderFormat();
-        return ChatBoth(OrderRequest(f), text, (_, _, err) =>
+        await ChatBoth(OrderRequest(f), text, (_, resp, err) =>
         {
-            var e = Mismatch(err);
-            Assert.Equal([new SchemaProblem { Message = "not a JSON document" }], e.Problems);
-            WantServed(e.Response);
-            var resp = e.Response!;
-            Assert.Equal(response, resp.Response);
+            Assert.Null(err);
+            WantServed(resp);
+            Assert.Equal("{\"status\":\"s\",\"eta_days\":1}", resp!.Response);
+            Assert.Equal([new Mend(MendKind.Edges, 1)], resp.Mends);
+        });
+        var skip = OrderFormat(skipCheck: true);
+        await ChatBoth(OrderRequest(skip), text, (_, resp, err) =>
+        {
+            Assert.Null(err);
+            WantServed(resp);
+            Assert.Equal(response, resp!.Response);
+            Assert.Empty(resp.Mends);
             Assert.ThrowsAny<JsonException>(() => resp.GetDocument());
             Assert.ThrowsAny<JsonException>(() => resp.Deserialize(TestJsonContext.Default.OrderStatusDoc));
             var again = Assert.Throws<PlexonSchemaMismatchException>(() => resp.CheckFormat(f));
+            Assert.Equal([new SchemaProblem { Message = "not a JSON document" }], again.Problems);
             Assert.Same(resp, again.Response);
         });
     }
@@ -333,15 +344,16 @@ public class ChatSchemaTests
         return [.. lines];
     }
 
-    // An answer that only calls a tool has no document to check. One that calls a tool and also
-    // writes text has its text checked.
+    // With the format delivery, an answer that only calls a tool has no document to check. One that
+    // calls a tool and also writes text has its text checked. (With the answer tool such a reply is
+    // never checked: the vectors of testdata/answertool hold that case.)
     [Theory]
     [InlineData("", false)]
     [InlineData(" \n ", false)]
     [InlineData("Let me look that up.", true)]
     public Task Chat_ChecksToolCallAnswersOnlyWithText(string text, bool mismatch)
     {
-        var req = OrderRequest(OrderFormat());
+        var req = OrderRequest(OrderFormat(delivery: Delivery.Format));
         req.Tools = [new Tool { Name = "get_weather", Description = "The weather in a city.", InputSchema = Json("""{"type":"object"}""") }];
         return ChatBoth(req, text, (_, resp, err) =>
         {
@@ -414,16 +426,22 @@ public class ChatSchemaTests
     }
 
     // A summarizer turn answers whole on a stream: the raw reply, marker included, is what
-    // CollectAsync reads, so one marker is cut and never two.
+    // CollectAsync reads, so one marker is cut and never two. SkipCheck shows the read alone; with
+    // the check on the second marker is text before the document, and the edges mend takes it off
+    // (contract A6).
     [Fact]
     public async Task ChatStream_WholeAnswerIsReadOnce()
     {
         using var fs = new FakeServer();
         fs.On(Route, FakeServer.Json(200, PlainAnswer("<final>true</final><final>false</final>{\"status\":\"s\",\"eta_days\":1}")));
         using var c = fs.NewClient(CompanyKey);
-        var s = await c.Account("a").ChatStreamAsync(OrderRequest(OrderFormat()));
-        var e = await Assert.ThrowsAsync<PlexonSchemaMismatchException>(() => s.CollectAsync());
-        Assert.Equal("<final>false</final>{\"status\":\"s\",\"eta_days\":1}", e.Response!.Response);
+        var s = await c.Account("a").ChatStreamAsync(OrderRequest(OrderFormat(skipCheck: true)));
+        var read = await s.CollectAsync();
+        Assert.Equal("<final>false</final>{\"status\":\"s\",\"eta_days\":1}", read.Response);
+        s = await c.Account("a").ChatStreamAsync(OrderRequest(OrderFormat()));
+        var mended = await s.CollectAsync();
+        Assert.Equal("{\"status\":\"s\",\"eta_days\":1}", mended.Response);
+        Assert.Equal([new Mend(MendKind.Edges, 1)], mended.Mends);
     }
 
     // A turn answered as one body is whole before the first event: a loop left early does not
@@ -454,7 +472,9 @@ public class ChatSchemaTests
         {
             fs.On(Route, FakeServer.Stream(StreamedAnswer(Text)));
             using var c = fs.NewClient(CompanyKey);
-            var s = await c.Account("a").ChatStreamAsync(OrderRequest(OrderFormat()));
+            // The format delivery: its content events arrive as they come, so a stream can be
+            // closed after the first one.
+            var s = await c.Account("a").ChatStreamAsync(OrderRequest(OrderFormat(delivery: Delivery.Format)));
             await foreach (var ev in s)
             {
                 if (ev.Type == ChatEventType.Content)
@@ -813,7 +833,8 @@ public class ChatSchemaTests
                 : [("a null response", null), ("an empty response", new ChatResponse { Response = "" })];
             foreach (var (kind, resp) in responses)
             {
-                var f = ResponseFormat.JsonSchema("answer", Json(AnswerSchemaText));
+                // The text form over the format delivery, the body of Plan 76's vectors.
+                var f = ResponseFormat.JsonSchema("answer", Json(AnswerSchemaText), delivery: Delivery.Format);
                 var msgs = new List<Message>(8) { Message.UserText("x") };
                 var req = new ChatRequest { Messages = msgs, ResponseFormat = f, SessionId = "s1" };
                 var repair = new PlexonSchemaMismatchException(resp, v.Problems).BuildRepairRequest(req);
@@ -866,6 +887,7 @@ public class ChatSchemaTests
             ["InputModality"] = "voice",
             ["Examples"] = new[] { new Example { Input = "a", Output = "b" } },
             ["ResponseFormat"] = OrderFormat(),
+            ["MaxRepairCalls"] = 2,
         };
         var props = typeof(ChatRequest).GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(p => p.SetMethod is { IsPublic: true })
@@ -991,5 +1013,124 @@ public class ChatSchemaTests
         var resp = await c.Account("a").ChatAsync(new ChatRequest { Messages = [Message.UserText("x")], Tools = [tool] });
         Assert.Single(fs.Requests);
         Assert.Throws<PlexonUnsupportedSchemaException>(() => resp.ToolCalls![0].CheckArguments(tool));
+    }
+
+    // Plan 83's mends, through ChatAsync and CollectAsync: the document taken out of the text
+    // around it, "" written where the model wrote null for a plain string, and neither costing a call.
+    [Theory]
+    [InlineData("edges", "Here it is: {\"status\":\"shipped\",\"eta_days\":2} Anything else?", "{\"status\":\"shipped\",\"eta_days\":2}", "[{\"kind\":\"edges\",\"count\":1}]")]
+    [InlineData("edges, a closer missing", "```json\n{\"status\":\"shipped\",\"eta_days\":2,\n```", "{\"status\":\"shipped\",\"eta_days\":2}", "[{\"kind\":\"edges\",\"count\":1}]")]
+    [InlineData("null strings", "{\"status\":null, \"eta_days\": 2}", "{\"status\":\"\", \"eta_days\": 2}", "[{\"kind\":\"null_strings\",\"count\":1}]")]
+    [InlineData("edges, then null strings", "Sure. {\"status\":null,\"eta_days\":2}}", "{\"status\":\"\",\"eta_days\":2}", "[{\"kind\":\"edges\",\"count\":1},{\"kind\":\"null_strings\",\"count\":1}]")]
+    public Task Chat_MendsAnAnswerThatMissed(string name, string text, string mended, string mends)
+    {
+        var f = OrderFormat();
+        return ChatBoth(OrderRequest(f), text, (label, resp, err) =>
+        {
+            Assert.True(err is null, $"{name}: {err}");
+            WantServed(resp);
+            Assert.Equal(mended, resp!.Response);
+            Assert.Equal(mends, SchemaMendTests.MendsJson(resp.Mends));
+            Assert.True(resp.DocumentRead);
+            // The mended document is the answer: the caller's own check and decode see it.
+            resp.CheckFormat(f);
+            Assert.Equal(mended, resp.GetDocument().GetRawText());
+            if (label == "plain")
+            {
+                Assert.Equal(["clinic"], resp.Marketplaces!);
+            }
+        });
+    }
+
+    // Every ChatBoth above runs against fakes that answer once: a mend sends nothing more.
+    [Fact]
+    public async Task Chat_AMendSendsNoSecondRequest()
+    {
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Json(200, PlainAnswer("Here: {\"status\":null,\"eta_days\":2}")));
+        using var c = fs.NewClient(CompanyKey);
+        var resp = await c.Account("a").ChatAsync(OrderRequest(OrderFormat()));
+        Assert.Equal(2, resp.Mends.Count);
+        Assert.Single(fs.Requests);
+    }
+
+    // A miss that no mend fixes reports the problems of the text the model wrote, and the response
+    // keeps that text, with no mends.
+    [Theory]
+    [InlineData("edges that still miss", "Sure: {\"status\":\"shipped\",\"eta_days\":\"2\"}", "(root): not a JSON document")]
+    [InlineData("a null fill that leaves another problem", "{\"status\":null,\"eta_days\":\"2\"}", "/eta_days: expected integer, got string; /status: expected string, got null")]
+    [InlineData("a null where a number goes", "{\"status\":\"s\",\"eta_days\":null}", "/eta_days: expected integer, got null")]
+    [InlineData("a text that ends inside a string", "{\"status\":\"shipp", "(root): not a JSON document")]
+    public Task Chat_AMissKeepsTheProblemsOfTheTextAsWritten(string name, string text, string problems) =>
+        ChatBoth(OrderRequest(OrderFormat()), text, (_, resp, err) =>
+        {
+            Assert.Null(resp);
+            var e = Mismatch(err);
+            Assert.True(problems == string.Join("; ", e.Problems), $"{name}: {string.Join("; ", e.Problems)}");
+            WantServed(e.Response);
+            Assert.Equal(text, e.Response!.Response);
+            Assert.Empty(e.Response.Mends);
+        });
+
+    // SkipCheck leaves the answer unchecked, so nothing is mended either.
+    [Fact]
+    public Task Chat_SkipCheckDoesNotMend() =>
+        ChatBoth(OrderRequest(OrderFormat(skipCheck: true)), "Here: {\"status\":null}", (_, resp, err) =>
+        {
+            Assert.Null(err);
+            Assert.Equal("Here: {\"status\":null}", resp!.Response);
+            Assert.Empty(resp.Mends);
+        });
+
+    // An answer that matched as written carries no mends, and a call with no format none either.
+    [Fact]
+    public async Task Chat_NoMendsWhenNoneRan()
+    {
+        await ChatBoth(OrderRequest(OrderFormat()), """{"status":"shipped","eta_days":2}""", (_, resp, err) =>
+        {
+            Assert.Null(err);
+            Assert.Same(new ChatResponse().Mends, resp!.Mends);
+        });
+        await ChatBoth(new ChatRequest { Messages = [Message.UserText("x")] }, "Here: {\"status\":null}", (_, resp, err) =>
+        {
+            Assert.Null(err);
+            Assert.Equal("Here: {\"status\":null}", resp!.Response);
+            Assert.Empty(resp.Mends);
+        });
+    }
+
+    // CheckFormat, GetDocument and Deserialize never mend: a response built by the caller whose
+    // document needs a mend is a mismatch, and stays as it is.
+    [Fact]
+    public void CheckFormat_NeverMends()
+    {
+        var f = OrderFormat();
+        var edges = new ChatResponse { Response = "Here: {\"status\":\"s\",\"eta_days\":1}" };
+        var e = Assert.Throws<PlexonSchemaMismatchException>(() => edges.CheckFormat(f));
+        Assert.Equal("(root): not a JSON document", string.Join("; ", e.Problems));
+        Assert.Same(edges, e.Response);
+        Assert.Empty(edges.Mends);
+        Assert.ThrowsAny<JsonException>(() => edges.GetDocument());
+        Assert.ThrowsAny<JsonException>(() => edges.Deserialize(TestJsonContext.Default.OrderStatusDoc));
+
+        var nulls = new ChatResponse { Response = "{\"status\":null,\"eta_days\":1}" };
+        e = Assert.Throws<PlexonSchemaMismatchException>(() => nulls.CheckFormat(f));
+        Assert.Equal("/status: expected string, got null", string.Join("; ", e.Problems));
+        Assert.Equal("{\"status\":null,\"eta_days\":1}", nulls.Response);
+        Assert.Empty(nulls.Mends);
+    }
+
+    // Mends is never null, is not serialised, and a default response still equals another.
+    [Fact]
+    public void ChatResponse_Mends()
+    {
+        Assert.Equal(new ChatResponse(), new ChatResponse());
+        Assert.Empty(new ChatResponse().Mends);
+        Assert.Empty(new ChatResponse { Mends = null! }.Mends);
+        var mended = new ChatResponse { Response = "{}", Mends = [new Mend(MendKind.Edges, 1)] };
+        Assert.DoesNotContain("Mends", JsonSerializer.Serialize(mended, PlexonJsonContext.Default.ChatResponse), StringComparison.OrdinalIgnoreCase);
+        var decoded = JsonSerializer.Deserialize("""{"success":true,"response":"x","mends":[{"kind":"edges","count":1}]}""", PlexonJsonContext.Default.ChatResponse)!;
+        Assert.Empty(decoded.Mends);
+        Assert.Equal(new Mend(MendKind.NullStrings, 2), new Mend(MendKind.NullStrings, 2));
     }
 }

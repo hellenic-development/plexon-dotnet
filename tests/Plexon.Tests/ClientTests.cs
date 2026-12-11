@@ -391,7 +391,7 @@ public class ClientTests
         Assert.Equal(want, PlexonClient.VersionFrom(informational));
 
     [Fact]
-    public void VersionIsThePackageVersion() => Assert.Equal("0.0.1", PlexonClient.Version);
+    public void VersionIsThePackageVersion() => Assert.Equal("0.0.2", PlexonClient.Version);
 
     // The README's registration with IHttpClientFactory, run once: the client it registers carries
     // the configured key and sends through the named client. The test only puts the fake under it.

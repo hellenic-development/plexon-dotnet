@@ -592,8 +592,9 @@ public sealed record SchemaProblem
 /// <summary>
 /// A JSON document that does not match its schema. From a chat call it is thrown after the call was
 /// served and charged, so <see cref="Response"/> still holds the answer, its usage and its charge:
-/// yours to log, show or repair. It is not a <see cref="PlexonException"/>, because the server did
-/// not refuse anything.
+/// yours to log, show or repair. It comes after the free mends failed and after every repair call
+/// <see cref="ChatRequest.MaxRepairCalls"/> asked for missed too. It is not a
+/// <see cref="PlexonException"/>, because the server did not refuse anything.
 /// </summary>
 public sealed class PlexonSchemaMismatchException : Exception
 {
@@ -637,7 +638,9 @@ public sealed class PlexonSchemaMismatchException : Exception
 
     /// <summary>
     /// The answer that was served and charged, with <see cref="ChatResponse.Response"/> as the
-    /// library read it. Null when the exception comes from <see cref="ToolCall.CheckArguments"/>.
+    /// library read it, before any mend: the problems are those of the text the model wrote. After
+    /// repair calls it is the last answer, and its <see cref="ChatResponse.Repairs"/> holds the earlier
+    /// ones. Null when the exception comes from <see cref="ToolCall.CheckArguments"/>.
     /// </summary>
     public ChatResponse? Response { get; }
 
@@ -645,17 +648,25 @@ public sealed class PlexonSchemaMismatchException : Exception
     public IReadOnlyList<SchemaProblem> Problems { get; }
 
     /// <summary>
-    /// Builds a new request that asks the model to answer again: the messages of
-    /// <paramref name="request"/>, then the answer that did not match as an assistant message (left
-    /// out when there is none or its text is empty), then one user message that names every problem
-    /// and asks for the JSON document alone. Every other setting is carried over, the same
-    /// <see cref="ResponseFormat"/> included, and <paramref name="request"/> is not changed. A repair
-    /// request carries no <see cref="ChatRequest.Knowledge"/>; set it again, with
-    /// <see cref="KnowledgeAsk.Query"/>, if the repair needs the passages; that call pays the fee again.
+    /// Builds a new request that asks the model to answer again, in the form the answer came in.
+    /// Every setting of <paramref name="request"/> is carried over, the same
+    /// <see cref="ResponseFormat"/> and <see cref="ChatRequest.Tools"/> included, except
+    /// <see cref="ChatRequest.Knowledge"/>, which is left out, and the messages, a new list:
+    /// <paramref name="request"/> is not changed.
     /// <para>
-    /// The library sends nothing. Sending the repair request is a second call, charged like the
-    /// first, and the choice is yours. An empty answer, or one of white space only, is the case it
-    /// is made for.
+    /// An answer that came as text (<c>response_format</c>, or a reply that called no tool) is
+    /// followed by the answer as an assistant message (left out when its text is empty) and a user
+    /// message that names every problem. An answer that came as a call to the answer tool is followed
+    /// by that call, as received, and a tool message for it that names every problem and asks for the
+    /// call again. The problems give paths and keywords, never a value of the answer.
+    /// </para>
+    /// <para>
+    /// Use the result for the repair call only: the conversation goes on from your own messages and
+    /// <see cref="ChatResponse.ToMessage"/>. <see cref="ChatRequest.MaxRepairCalls"/> sends this same
+    /// request for you. Sending it is a second call, charged like the first. Knowledge is left off
+    /// because the last message is the repair instruction, and a search for its words would charge the
+    /// fee again; set it again, with <see cref="KnowledgeAsk.Query"/>, if the repair needs the
+    /// passages, and that call pays the fee again.
     /// </para>
     /// </summary>
     /// <param name="request">The request whose answer did not match.</param>
@@ -664,17 +675,81 @@ public sealed class PlexonSchemaMismatchException : Exception
         ArgumentNullException.ThrowIfNull(request);
         var messages = new List<Plexon.Message>((request.Messages?.Count ?? 0) + 2);
         messages.AddRange(request.Messages ?? []);
-        if (Response is { Response.Length: > 0 })
+        if (Response?.AnswerCall is { } call)
         {
-            messages.Add(Plexon.Message.AssistantText(Response.Response));
+            // The assistant message carries the call alone: no content key on the wire.
+            messages.Add(new Plexon.Message { Role = Role.Assistant, ToolCalls = [call] });
+            messages.Add(new Plexon.Message
+            {
+                Role = Role.Tool,
+                ToolCallId = call.Id,
+                Name = ResponseFormat.AnswerToolName,
+                Content = ToolRepairText(Problems, Response.Unwrapped),
+            });
         }
-        messages.Add(Plexon.Message.UserText(SchemaDocument.RepairText(Problems)));
+        else
+        {
+            if (Response is { Response.Length: > 0 })
+            {
+                messages.Add(Plexon.Message.AssistantText(Response.Response));
+            }
+            messages.Add(Plexon.Message.UserText(SchemaDocument.RepairText(Problems)));
+        }
         var repair = request.CopyWith(messages);
         // The last message is the repair instruction: a search for its words finds nothing useful
         // and would charge the question's fee again.
         repair.Knowledge = null;
         return repair;
     }
+
+    /// <summary>
+    /// The tool message of a repair in the tool form. When the answer was taken out of the wrapper
+    /// the model wrote the wrapper, so each path is given under <c>/answer</c>, the root as
+    /// <c>/answer</c> itself.
+    /// </summary>
+    private static string ToolRepairText(IReadOnlyList<SchemaProblem> problems, bool unwrapped)
+    {
+        var parts = problems.Select(p => unwrapped ? "/answer" + p.Path + ": " + p.Message : p.ToString());
+        return "Your previous answer did not match the required JSON schema. Problems: " +
+            string.Join("; ", parts) +
+            ". Call " + ResponseFormat.AnswerToolName + " again with the corrected answer.";
+    }
+}
+
+/// <summary>
+/// An earlier answer of a call that sent repair calls (<see cref="ChatRequest.MaxRepairCalls"/>): the
+/// answer that was served and charged, and the problems that sent the next repair call.
+/// </summary>
+/// <param name="Response">The answer as it was read, with its own usage and charge. Its <see cref="ChatResponse.Repairs"/> is empty.</param>
+/// <param name="Problems">The places of that answer that did not match.</param>
+public sealed record RepairAttempt(ChatResponse Response, IReadOnlyList<SchemaProblem> Problems);
+
+/// <summary>
+/// A repair call that failed: a lost connection, an error the server answered, or a cancelled token.
+/// It ends the repairs, and the call is not sent again. Its message is
+/// <c>plexon: repair call &lt;n&gt; failed: </c> and the inner exception's message.
+/// <see cref="Exception.InnerException"/> is why it failed: a <see cref="PlexonException"/> the
+/// server sent, an <see cref="HttpRequestException"/>, or an <see cref="OperationCanceledException"/>,
+/// so a token cancelled during a repair call arrives here and not as a bare cancellation. It is
+/// neither a <see cref="PlexonException"/> nor a <see cref="PlexonSchemaMismatchException"/>.
+/// </summary>
+public sealed class PlexonRepairFailedException : Exception
+{
+    internal PlexonRepairFailedException(int n, Exception innerException, ChatResponse response, IReadOnlyList<SchemaProblem> problems)
+        : base($"plexon: repair call {n} failed: {innerException.Message}", innerException)
+    {
+        Response = response;
+        Problems = problems;
+    }
+
+    /// <summary>
+    /// The last answer that was served and charged, with the earlier ones in its
+    /// <see cref="ChatResponse.Repairs"/>.
+    /// </summary>
+    public ChatResponse Response { get; }
+
+    /// <summary>That answer's problems, the ones the failed call carried.</summary>
+    public IReadOnlyList<SchemaProblem> Problems { get; }
 }
 
 /// <summary>

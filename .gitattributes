@@ -3,3 +3,5 @@
 # The schema check vectors are byte-identical copies of plexon-go/testdata: no conversion, ever.
 tests/Plexon.Tests/testdata/schemacheck/** -text
 tests/Plexon.Tests/testdata/schematexts/** -text
+tests/Plexon.Tests/testdata/schemamend/** -text
+tests/Plexon.Tests/testdata/answertool/** -text
