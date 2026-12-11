@@ -529,6 +529,8 @@ Before that exception reaches you the library does up to three things, cheapest 
 
 By default the schema goes to the model as one more tool, named `submit_answer` (`ResponseFormat.AnswerToolName`), last in the request's tools, and the tool choice asks the model to call it. The answer is that call's arguments. You read it as the reply's text, in `resp.Response`, `resp.GetDocument()` and `resp.Deserialize`, never as a tool call: it is not in `resp.ToolCalls`, and text the model writes beside the call is dropped.
 
+The library also adds one sentence to the request's instructions, after your own and a blank line: "Hand in your final answer by calling the submit_answer tool, with the whole answer as its arguments. Never write the final answer as text." The tool choice alone was not enough. The model behind `plexon-1.0` sometimes ignored it while thinking and answered in prose: 33 of 196 replayed calls without the sentence, 0 of 216 with it (2026-12-11). `Delivery.Format` sends no such sentence.
+
 The reason is a measurement. On 2026-12-11, in a tool loop beside one real tool, run to its answer, 30 of 30 answers matched their schema when it went as the answer tool, and 16 of 30 when it went as `response_format`. Each `response_format` miss we kept matched once the text around the document was taken off, mostly a code fence with a sentence after it.
 
 The format's `Delivery` picks the way. Its default, `Delivery.Auto`, sends the answer tool where it was measured and `response_format` everywhere else. So auto keeps `response_format` on a model other than `Model.Default` and `Model.Code` (`Model.Clinical`, `Model.Image`, a name the library does not know), on a mode other than `Mode.Ask` (a summarizer call too), on a call with `WebTools` (the server refuses tools beside web tools), and for a schema whose top level is not an object and that holds a `$ref`. To choose yourself, pass `delivery` when you build the format:
@@ -570,6 +572,8 @@ They are off by default. Set `MaxRepairCalls` to 1, 2 or 3 and, after a miss the
 
 A repair carries your request, the latest answer that missed (never the earlier ones, so it does not grow) and that answer's problems as paths and keywords, never a value from the answer. An answer that came through the answer tool goes back as that call, with a tool message that names the problems; an answer that came as text goes back as an assistant message, with a user message that names them. `Knowledge` is left off a repair, so its passages are not searched for or charged again. The library builds every repair from its own copy of your request, taken when the call starts, so changing the request or its message list after that does not change a repair.
 
+One case changes the form. Some models hold an answer to a schema while they write it, when the schema is sent as `response_format` with no tools, and the server says so on each answer it serves: `resp.FormatHeld`. When the answer that missed says `FormatHeld`, went out as the answer tool, and its schema needed no wrapper, the repair goes as `response_format`: your tools, the tool choice and the library's sentence are left off (your own instructions stay), the answer goes back as an assistant message and the problems as a user message. The repair carries a copy of your format with `Delivery.Format`; your own `ResponseFormat` and `Tools` are not changed. A summarizer call keeps the form its answer came in. We measured it on 2026-12-11 on such a model. On long reports a repair sent this way matched 9 of 9, where the answer tool again matched 3 of 9; on short answers both matched 18 of 18. `FormatHeld` is not a promise: an answer cut short by the output limit still misses. Each repair looks at the latest answer, so when a repair's reply does not say `FormatHeld`, the next repair takes the usual form, answer tool included. It costs more than an answer tool repair, because a call without the tools shares only the start of the prompt with the tool calls before it and reads little from the prompt cache. In a run on 2026-12-11 one such repair, on a conversation of 113,000 tokens, read a tenth of its prompt from the cache and cost 3.8 credits; the answer tool calls of the same run, which read 94% from the cache, cost about 0.4 credits each.
+
 ```csharp
 var request = new ChatRequest { Messages = conversation.GetMessages(), ResponseFormat = format, MaxRepairCalls = 2 };
 try
@@ -597,7 +601,7 @@ catch (PlexonRepairFailedException e)
 
 A repair call that itself fails (a lost connection, an error the server answered, a cancelled token) ends the repairs and throws `PlexonRepairFailedException`, whose message is `plexon: repair call <n> failed: ` and the inner exception's message. Its `Response` is the last answer served, with the earlier ones in its `Repairs`, its `Problems` are that answer's problems, and its `InnerException` says why the call failed: a `PlexonException`, an `HttpRequestException` or an `OperationCanceledException`. So a token cancelled during a repair call arrives as `PlexonRepairFailedException`, not as a bare `OperationCanceledException`. It is neither a `PlexonException` nor a `PlexonSchemaMismatchException`, so catch it by name. A failed repair call is not sent again.
 
-To send a repair yourself, `e.BuildRepairRequest(request)` builds the request the library would send. Use it for that one call: the conversation goes on from your own messages and `resp.ToMessage()`.
+To send a repair yourself, `e.BuildRepairRequest(request)` builds the request the library would send, in the same form: it reads `FormatHeld` off `e.Response`, also on a `PlexonSchemaMismatchException` you built yourself. Use it for that one call: the conversation goes on from your own messages and `resp.ToMessage()`.
 
 One real case to plan for: an answer can come back empty, or as white space only. That is a miss with the single problem `empty answer`. No mend fixes it, so it is the case a repair call is for.
 
@@ -652,6 +656,8 @@ With the answer tool there is no `response_format` key, and the tool goes last i
 ```json
 {"name": "submit_answer", "description": "Submits your final answer. Call it once, with the whole answer as its arguments.", "inputSchema": {...}}
 ```
+
+The same body carries the answer tool's sentence in `custom_system_prompts`, after your `Instructions` and a blank line.
 
 `ToolChoice.None` forbids a tool call, so the model answers in words. Use it on the last pass of a tool loop: your tools can stay in the request (`"tool_choice": "none"` goes out with `mcp_tools` still in the body), so you need not build a new tool list for that pass. On a call that also sends the answer tool, it goes out as `submit_answer` instead, as said above.
 

@@ -239,10 +239,139 @@ public class RepairTests
         { "the tool form", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", AnswerCall("call_1", """{"ok":"yes"}"""), false },
         { "the tool form, unwrapped", """{"type":"array","items":{"type":"string"}}""", AnswerCall("call_1", """{"answer":[1]}"""), false },
         { "the text form, with format", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", PlainAnswer("```json\n{\"ok\":1}\n```"), true },
+        { "the held form, from an answer call", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", Held(AnswerCall("call_1", """{"ok":"yes"}""")), false },
+        { "the held form, from text", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", Held(PlainAnswer("It is fine.")), false },
+        { "held and wrapped: the tool form", """{"type":"array","items":{"type":"string"}}""", Held(AnswerCall("call_1", """{"answer":[1]}""")), false },
+        { "held with format: the text form", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", Held(PlainAnswer("""{"ok":1}""")), true },
     };
 
+    /// <summary>
+    /// A whole chat answer whose model holds a format as it writes: <paramref name="body"/> with
+    /// <c>"format_held":true</c> added as its last member.
+    /// </summary>
+    private static string Held(string body) => body[..^1] + ",\"format_held\":true}";
+
+    /// <summary>
+    /// A stream's usage event from a model that holds a format as it writes: the same event carries
+    /// context_window and format_held.
+    /// </summary>
+    private const string HeldUsage = """data:{"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15},"context_window":200000,"format_held":true}""";
+
+    public static TheoryData<string, string, bool, Delivery, bool, bool> HeldForms() => new()
+    {
+        { "held under auto", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", false, Delivery.Auto, true, true },
+        { "held, with SkipCheck", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", true, Delivery.Auto, true, true },
+        { "held under the tool delivery", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", false, Delivery.Tool, true, true },
+        { "not held", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", false, Delivery.Auto, false, false },
+        { "held but wrapped", """{"type":"array","items":{"type":"string"}}""", false, Delivery.Auto, true, false },
+        { "held under the format delivery", """{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""", false, Delivery.Format, true, false },
+    };
+
+    // Go's TestRepairRequestHeldForm: the held form of B4 on a hand-built miss (as pnoe-ai builds it,
+    // with and without SkipCheck). A response that says FormatHeld, on a request that goes out as the
+    // answer tool with an unwrapped schema, gets a repair sent as response_format with no tools.
+    // Anything else keeps today's form. The caller's format (its Delivery still Auto) and tools are
+    // never changed.
+    [Theory]
+    [MemberData(nameof(HeldForms))]
+    public async Task BuildRepairRequest_HeldForm(string name, string schema, bool skipCheck, Delivery delivery, bool held, bool wantHeld)
+    {
+        const string wantMessages = """[{"role":"user","content":"x"},{"role":"assistant","content":"{\"ok\":\"yes\"}"},{"role":"user","content":"Your previous answer did not match the required JSON schema. Problems: /ok: expected boolean, got string. Answer again with the JSON document only: no Markdown code fence and no other text."}]""";
+        var s = Json(schema);
+        var f = ResponseFormat.JsonSchema("answer", s, strict: true, skipCheck: skipCheck, delivery: delivery);
+        var tools = new List<Tool>(4) { WeatherTool };
+        var knowledge = new KnowledgeAsk();
+        var req = new ChatRequest
+        {
+            Messages = [Message.UserText("x")],
+            Instructions = "Be brief.",
+            Tools = tools,
+            ToolChoice = ToolChoice.Auto,
+            Knowledge = knowledge,
+            ResponseFormat = f,
+        };
+        var e = new PlexonSchemaMismatchException(new ChatResponse { Response = """{"ok":"yes"}""", FormatHeld = held }, NotBoolean);
+        var repair = e.BuildRepairRequest(req);
+
+        // The caller's request is as it was.
+        Assert.Same(f, req.ResponseFormat);
+        Assert.Equal(delivery, f.Delivery);
+        Assert.True(f.Name == "answer" && f.Strict && f.SkipCheck == skipCheck && f.Schema.GetRawText() == s.GetRawText(), $"{name}: the caller's format changed");
+        Assert.Same(tools, req.Tools);
+        Assert.Same(WeatherTool, Assert.Single(tools));
+        Assert.Equal(4, tools.Capacity);
+        Assert.Single(req.Messages!);
+        Assert.Equal(ToolChoice.Auto, req.ToolChoice);
+        Assert.Same(knowledge, req.Knowledge);
+
+        // The repair.
+        Assert.Equal(wantMessages, PlexonJson.ToText([.. repair.Messages!], PlexonJsonContext.Default.MessageArray));
+        Assert.Null(repair.Knowledge);
+        Assert.Equal("Be brief.", repair.Instructions);
+        if (!wantHeld)
+        {
+            Assert.Same(f, repair.ResponseFormat);
+            Assert.Same(tools, repair.Tools);
+            Assert.Equal(ToolChoice.Auto, repair.ToolChoice);
+            return;
+        }
+        var g = repair.ResponseFormat;
+        Assert.NotNull(g);
+        Assert.NotSame(f, g);
+        Assert.Equal(Delivery.Format, g.Delivery);
+        Assert.True(g.Name == f.Name && g.Strict == f.Strict && g.SkipCheck == f.SkipCheck && g.Schema.GetRawText() == f.Schema.GetRawText(), $"{name}: held format differs");
+        Assert.Null(repair.Tools);
+        Assert.True(string.IsNullOrEmpty(repair.ToolChoice), $"held repair kept tool_choice \"{repair.ToolChoice}\"");
+
+        // On the wire: the format delivery, the caller's instructions alone.
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Json(200, Held(PlainAnswer("""{"ok":true}"""))));
+        using var c = fs.NewClient(CompanyKey);
+        var resp = await c.Account("a").ChatAsync(repair);
+        Assert.Equal("""{"ok":true}""", resp.Response);
+        Assert.True(resp.FormatHeld);
+        var want = """{"flags":{"mode":"ask"},"messages":""" + wantMessages + ""","provider":{"name":"plexon","model":"plexon-1.0"},"custom_system_prompts":"Be brief.","response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"strict":true}}}""";
+        Assert.True(fs.Requests[0].BodyText == want, $"{name}: body\n got {fs.Requests[0].BodyText}\nwant {want}");
+    }
+
+    // Go's TestCollectRepairsAHeldStreamInTheHeldForm: a stream whose usage event says format_held
+    // carries it on GetResponse and after Collect, and Collect repairs it in the held form.
+    [Fact]
+    public async Task Collect_RepairsAHeldStreamInTheHeldForm()
+    {
+        var req = AnswerRequest(AnswerSchema, WeatherTool);
+        req.MaxRepairCalls = 1;
+        var (s, fs, c) = await OpenAnswerStream(req,
+            FakeServer.Stream(Piece("call_1", "submit_answer", """{"ok":"yes"}"""), HeldUsage, StreamMetered, StreamDone),
+            FakeServer.Json(200, Held(PlainAnswer("""{"ok":true}"""))));
+        using (fs)
+        using (c)
+        {
+            var sawHeld = false;
+            await foreach (var ev in s)
+            {
+                if (ev.Type == ChatEventType.Usage)
+                {
+                    var now = s.GetResponse();
+                    sawHeld = now.FormatHeld && now.ContextWindow == 200000;
+                }
+            }
+            Assert.True(sawHeld, "GetResponse after the usage event does not say FormatHeld");
+            var resp = await s.CollectAsync();
+            Assert.Equal("""{"ok":true}""", resp.Response);
+            Assert.True(resp.FormatHeld);
+            var first = Assert.Single(resp.Repairs).Response;
+            Assert.True(first.FormatHeld && first.ContextWindow == 200000 && first.Response == """{"ok":"yes"}""", $"the streamed answer: {first.Response}");
+            var sent = fs.Requests;
+            Assert.Equal(2, sent.Count);
+            const string want = """{"flags":{"mode":"ask"},"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"{\"ok\":\"yes\"}"},{"role":"user","content":"Your previous answer did not match the required JSON schema. Problems: /ok: expected boolean, got string. Answer again with the JSON document only: no Markdown code fence and no other text."}],"provider":{"name":"plexon","model":"plexon-1.0"},"response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"strict":true}}}""";
+            Assert.True(sent[1].BodyText == want, $"repair body\n got {sent[1].BodyText}\nwant {want}");
+        }
+    }
+
     // Go's TestRepairRequestIsTheLoopsRequest: BuildRepairRequest answers the request the loop sends,
-    // byte for byte, in the form the answer came in.
+    // byte for byte, in the form B3 of the contract picks: the held form when the answer that missed
+    // says FormatHeld and went out as the answer tool unwrapped, otherwise the form the answer came in.
     [Theory]
     [MemberData(nameof(RepairForms))]
     public async Task BuildRepairRequest_IsTheLoopsRequest(string name, string schema, string reply, bool format)
@@ -332,6 +461,76 @@ public class RepairTests
         }
         Assert.Equal(2 * N, fs.Requests.Count);
         Assert.Same(WeatherTool, Assert.Single(tools));
+    }
+
+    // Go's TestHeldRepairSharedByConcurrentCalls: one format and one tools list shared by many calls at
+    // once, plain and streamed, each answer saying format_held, so each repair takes the held form. The
+    // held form copies the format; the caller's format and tools stay as they were, and every repair
+    // body is the held form.
+    [Fact]
+    public async Task HeldRepairSharedByConcurrentCalls()
+    {
+        const string wantRepair = """{"flags":{"mode":"ask"},"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"{\"ok\":\"no\"}"},{"role":"user","content":"Your previous answer did not match the required JSON schema. Problems: /ok: expected boolean, got string. Answer again with the JSON document only: no Markdown code fence and no other text."}],"provider":{"name":"plexon","model":"plexon-1.0"},"response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"strict":true}}}""";
+        using var fs = new FakeServer();
+        Script answer = (rec, ct) =>
+        {
+            var body = rec.Json();
+            if (body.GetProperty("messages").GetArrayLength() > 1)
+            {
+                return FakeServer.Json(200, Held(PlainAnswer("""{"ok":true}""")))(rec, ct);
+            }
+            var stream = body.TryGetProperty("stream", out var st) && st.ValueKind == JsonValueKind.True;
+            return stream
+                ? FakeServer.Stream(Piece("call_1", "submit_answer", """{"ok":"no"}"""), HeldUsage, StreamMetered, StreamDone)(rec, ct)
+                : FakeServer.Json(200, Held(AnswerCall("call_1", """{"ok":"no"}""")))(rec, ct);
+        };
+        fs.On(Route, answer);
+        using var c = fs.NewClient(CompanyKey);
+        var acct = c.Account("a");
+        var f = ResponseFormat.JsonSchema("answer", AnswerSchema);
+        var tools = new List<Tool>(1) { WeatherTool };
+        const int N = 16;
+        var calls = Enumerable.Range(0, N).Select(i => Task.Run(async () =>
+        {
+            var req = new ChatRequest { Messages = [Message.UserText("x")], ResponseFormat = f, MaxRepairCalls = 1 };
+            if (i % 3 == 0)
+            {
+                req.Tools = tools;
+            }
+            ChatResponse resp;
+            if (i % 2 == 0)
+            {
+                resp = await acct.ChatAsync(req);
+            }
+            else
+            {
+                var s = await acct.ChatStreamAsync(req);
+                resp = await s.CollectAsync();
+            }
+            Assert.Same(f, req.ResponseFormat);
+            Assert.True(i % 3 != 0 || ReferenceEquals(tools, req.Tools), $"call {i}: the request's tools were replaced");
+            return resp;
+        }));
+        foreach (var resp in await Task.WhenAll(calls))
+        {
+            Assert.Equal("""{"ok":true}""", resp.Response);
+            Assert.Single(resp.Repairs);
+            Assert.True(resp.FormatHeld);
+        }
+        var sent = fs.Requests;
+        Assert.Equal(2 * N, sent.Count);
+        var repairs = sent.Where(r => r.Json().GetProperty("messages").GetArrayLength() > 1).ToArray();
+        Assert.Equal(N, repairs.Length);
+        foreach (var r in repairs)
+        {
+            Assert.True(r.BodyText == wantRepair, $"repair body\n got {r.BodyText}\nwant {wantRepair}");
+        }
+
+        // The shared format and tools are as they were.
+        Assert.Equal(Delivery.Auto, f.Delivery);
+        Assert.True(f.Name == "answer" && f.Strict && !f.SkipCheck && f.Schema.GetRawText() == AnswerSchema.GetRawText(), "the shared format changed");
+        Assert.Same(WeatherTool, Assert.Single(tools));
+        Assert.Equal(1, tools.Capacity);
     }
 
     // Go's TestAnswerToolFullLoop: the full loop of the contract's section 6, run as a caller runs it.

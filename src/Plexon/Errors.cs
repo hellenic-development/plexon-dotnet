@@ -648,17 +648,27 @@ public sealed class PlexonSchemaMismatchException : Exception
     public IReadOnlyList<SchemaProblem> Problems { get; }
 
     /// <summary>
-    /// Builds a new request that asks the model to answer again, in the form the answer came in.
-    /// Every setting of <paramref name="request"/> is carried over, the same
-    /// <see cref="ResponseFormat"/> and <see cref="ChatRequest.Tools"/> included, except
-    /// <see cref="ChatRequest.Knowledge"/>, which is left out, and the messages, a new list:
-    /// <paramref name="request"/> is not changed.
+    /// Builds a copy of <paramref name="request"/> that asks the model to answer again.
+    /// <see cref="ChatRequest.Knowledge"/> is left out and the messages are a new list: the request's
+    /// own messages, <see cref="ChatRequest.Tools"/> and <see cref="ChatRequest.ResponseFormat"/> are
+    /// not changed.
     /// <para>
-    /// An answer that came as text (<c>response_format</c>, or a reply that called no tool) is
-    /// followed by the answer as an assistant message (left out when its text is empty) and a user
-    /// message that names every problem. An answer that came as a call to the answer tool is followed
-    /// by that call, as received, and a tool message for it that names every problem and asks for the
-    /// call again. The problems give paths and keywords, never a value of the answer.
+    /// The form follows the answer that missed. An answer that came as text (<c>response_format</c>,
+    /// or a reply that called no tool) is followed by the answer as an assistant message (left out
+    /// when its text is empty) and a user message that names every problem. An answer that came as a
+    /// call to the answer tool is followed by that call, as received, and a tool message for it that
+    /// names every problem and asks for the call again. In both, every other setting is as it was, the
+    /// same <see cref="ChatRequest.ResponseFormat"/> and <see cref="ChatRequest.Tools"/> included.
+    /// </para>
+    /// <para>
+    /// The held form replaces both when the answer says <see cref="ChatResponse.FormatHeld"/>,
+    /// <paramref name="request"/> went out as the answer tool, the schema needed no wrapper, and the
+    /// request is not a <see cref="Mode.Summarizer"/> call: the model holds a schema sent as <c>response_format</c> with no tools, so the repair is sent that
+    /// way. <see cref="ChatRequest.Tools"/> and <see cref="ChatRequest.ToolChoice"/> are null, and
+    /// <see cref="ChatRequest.ResponseFormat"/> is a copy of the request's with
+    /// <see cref="Delivery.Format"/>; the request's own format is not changed. The answer, an answer
+    /// call's arguments included, goes back in the text form. The problems give paths and keywords,
+    /// never a value of the answer.
     /// </para>
     /// <para>
     /// Use the result for the repair call only: the conversation goes on from your own messages and
@@ -675,7 +685,8 @@ public sealed class PlexonSchemaMismatchException : Exception
         ArgumentNullException.ThrowIfNull(request);
         var messages = new List<Plexon.Message>((request.Messages?.Count ?? 0) + 2);
         messages.AddRange(request.Messages ?? []);
-        if (Response?.AnswerCall is { } call)
+        var held = HeldFormat(request);
+        if (held is null && Response?.AnswerCall is { } call)
         {
             // The assistant message carries the call alone: no content key on the wire.
             messages.Add(new Plexon.Message { Role = Role.Assistant, ToolCalls = [call] });
@@ -696,10 +707,34 @@ public sealed class PlexonSchemaMismatchException : Exception
             messages.Add(Plexon.Message.UserText(SchemaDocument.RepairText(Problems)));
         }
         var repair = request.CopyWith(messages);
+        if (held is not null)
+        {
+            (repair.Tools, repair.ToolChoice, repair.ResponseFormat) = (null, null, held);
+        }
         // The last message is the repair instruction: a search for its words finds nothing useful
         // and would charge the question's fee again.
         repair.Knowledge = null;
         return repair;
+    }
+
+    /// <summary>
+    /// The format of a repair in the held form (the contract's B3 and B4), null when the repair keeps
+    /// the form its answer came in: the answer that missed says <see cref="ChatResponse.FormatHeld"/>,
+    /// the request's delivery came out as the answer tool, the schema travelled without the wrapper,
+    /// and the request is not a summarizer call. A <c>response_format</c> is sent only for a schema
+    /// whose root is an object, and the wrapper exists only as a tool, so a wrapped answer keeps the
+    /// tool form. The server refuses a <c>response_format</c> on a summarizer call, so one sent as the
+    /// answer tool by hand keeps the form its answer came in. The result is a new format with
+    /// <see cref="Delivery.Format"/>; the request's own is never changed.
+    /// </summary>
+    private ResponseFormat? HeldFormat(ChatRequest request)
+    {
+        if (request.ResponseFormat is not { } f || Response is not { FormatHeld: true } || request.Mode == Mode.Summarizer)
+        {
+            return null;
+        }
+        var (tool, wrapped, _) = AnswerSpec.DeliveryOf(request, f);
+        return tool && !wrapped ? f.WithFormatDelivery() : null;
     }
 
     /// <summary>

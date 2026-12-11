@@ -126,6 +126,7 @@ public class AnswerToolVectorTests
             Model = Str(r, "model"),
             Mode = Str(r, "mode"),
             SmallPrompt = Bool(r, "small_prompt"),
+            Instructions = Str(r, "instructions"),
             ToolChoice = Str(r, "tool_choice"),
         };
         if (r.TryGetProperty("messages", out var ms))
@@ -264,6 +265,9 @@ public class AnswerToolVectorTests
 
         var wantRepairs = want.TryGetProperty("repairs", out var wr) ? wr.GetInt32() : 0;
         Assert.Equal(wantRepairs, resp.Repairs.Count);
+
+        // Absent means false (the contract's B7).
+        Assert.True(Bool(want, "format_held") == resp.FormatHeld, $"FormatHeld = {resp.FormatHeld}, want {Bool(want, "format_held")}");
 
         Assert.Equal(Str(want, "message"), PlexonJson.ToText(resp.ToMessage(), PlexonJsonContext.Default.Message));
     }

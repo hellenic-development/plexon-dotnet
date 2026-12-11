@@ -424,7 +424,7 @@ public class AnswerToolTests
             var tools = i % 2 == 0
                 ? """[{"name":"get_weather","description":"The weather in a city.","inputSchema":{"type":"object"}},""" + Wrapper + """],"tool_choice":"required"}"""
                 : "[" + Wrapper + """],"tool_choice":"submit_answer"}""";
-            Assert.Equal("{\"flags\":{\"mode\":\"ask\"},\"messages\":[{\"role\":\"user\",\"content\":\"x" + i + "\"" + """}],"provider":{"name":"plexon","model":"plexon-1.0"},"mcp_tools":""" + tools, r.BodyText);
+            Assert.Equal("{\"flags\":{\"mode\":\"ask\"},\"messages\":[{\"role\":\"user\",\"content\":\"x" + i + "\"" + """}],"provider":{"name":"plexon","model":"plexon-1.0"},"custom_system_prompts":"Hand in your final answer by calling the submit_answer tool, with the whole answer as its arguments. Never write the final answer as text.","mcp_tools":""" + tools, r.BodyText);
         }
     }
 
@@ -451,7 +451,7 @@ public class AnswerToolTests
             Assert.Equal([new SchemaProblem { Path = "/ok", Keyword = "type", Message = "expected boolean, got string" }], first.Problems);
             var sent = fs.Requests;
             Assert.Equal(2, sent.Count);
-            Assert.Equal("""{"flags":{"mode":"ask"},"messages":[{"role":"user","content":"x"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"submit_answer","arguments":"{\"ok\":\"yes\"}"}}]},{"role":"tool","content":"Your previous answer did not match the required JSON schema. Problems: /ok: expected boolean, got string. Call submit_answer again with the corrected answer.","name":"submit_answer","tool_call_id":"call_1"}],"provider":{"name":"plexon","model":"plexon-1.0"},"mcp_tools":[{"name":"submit_answer","description":"Submits your final answer. Call it once, with the whole answer as its arguments.","inputSchema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}],"tool_choice":"submit_answer"}""", sent[1].BodyText);
+            Assert.Equal("""{"flags":{"mode":"ask"},"messages":[{"role":"user","content":"x"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"submit_answer","arguments":"{\"ok\":\"yes\"}"}}]},{"role":"tool","content":"Your previous answer did not match the required JSON schema. Problems: /ok: expected boolean, got string. Call submit_answer again with the corrected answer.","name":"submit_answer","tool_call_id":"call_1"}],"provider":{"name":"plexon","model":"plexon-1.0"},"custom_system_prompts":"Hand in your final answer by calling the submit_answer tool, with the whole answer as its arguments. Never write the final answer as text.","mcp_tools":[{"name":"submit_answer","description":"Submits your final answer. Call it once, with the whole answer as its arguments.","inputSchema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}],"tool_choice":"submit_answer"}""", sent[1].BodyText);
             Assert.Contains("\"stream\":true", sent[0].BodyText, StringComparison.Ordinal);
         }
     }

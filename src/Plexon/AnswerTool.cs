@@ -43,6 +43,19 @@ internal sealed class AnswerSpec
     private const string AnswerToolDescription = "Submits your final answer. Call it once, with the whole answer as its arguments.";
 
     /// <summary>
+    /// Rides in the request's instructions whenever the answer tool is sent, after the caller's own
+    /// and a blank line. The backing model does not always honor a forced tool choice while it is
+    /// thinking, and then answers in prose: replaying recorded requests on 2026-12-11, 33 of 196
+    /// forced calls came back as text without this sentence and 0 of 216 with it. It is constant
+    /// text, so a caller's cached prefix stays stable.
+    /// </summary>
+    private const string AnswerToolInstruction = "Hand in your final answer by calling the submit_answer tool, with the whole answer as its arguments. Never write the final answer as text.";
+
+    /// <summary>The instructions a request that sends the answer tool carries: the caller's, then the answer tool's sentence.</summary>
+    internal static string WithAnswerInstruction(string? instructions) =>
+        string.IsNullOrEmpty(instructions) ? AnswerToolInstruction : instructions + "\n\n" + AnswerToolInstruction;
+
+    /// <summary>
     /// The nesting Go's encoding/json reads before it gives up. The answer's arguments and the
     /// wrapper are parsed to this depth, so a deep document is read here as Go reads it.
     /// </summary>
@@ -85,17 +98,10 @@ internal sealed class AnswerSpec
     internal static (AnswerSpec Spec, IReadOnlyList<Tool>? Tools, string? ToolChoice) For(ChatRequest r, ResponseFormat f, string paramName)
     {
         var check = f.SkipCheck ? null : f.Compiled();
-        var wrapped = false;
-        var tool = false;
-        if (f.Delivery != Delivery.Format)
+        var (tool, wrapped, refused) = DeliveryOf(r, f);
+        if (refused)
         {
-            wrapped = !RootTypeIsObject(f.Schema);
-            var travels = !wrapped || !HoldsRef(f.Schema);
-            if (f.Delivery == Delivery.Tool && !travels)
-            {
-                throw new ArgumentException($"{ResponseFormat.InvalidSentence}: a schema whose top level is not an object and that holds a $ref cannot travel as the answer tool; use the format delivery", paramName);
-            }
-            tool = f.Delivery == Delivery.Tool || (travels && AutoPicksTheTool(r));
+            throw new ArgumentException($"{ResponseFormat.InvalidSentence}: a schema whose top level is not an object and that holds a $ref cannot travel as the answer tool; use the format delivery", paramName);
         }
         var spec = new AnswerSpec(f, tool, wrapped, check);
         if (!tool)
@@ -115,6 +121,28 @@ internal sealed class AnswerSpec
         tools.AddRange(callers);
         tools.Add(new Tool { Name = ResponseFormat.AnswerToolName, Description = AnswerToolDescription, InputSchema = wrapped ? WrapSchema(f.Schema) : f.Schema });
         return (spec, tools, AnswerToolChoice(callers.Count > 0, r.ToolChoice));
+    }
+
+    /// <summary>
+    /// How <paramref name="f"/> travels on <paramref name="r"/> (the contract's 3.1): Go's
+    /// <c>answerDelivery</c>. Tool is the answer tool; wrapped a schema whose top level is not an
+    /// object (reported under any delivery but the format); refused a <see cref="Delivery.Tool"/>
+    /// schema that cannot travel as a tool. <see cref="For"/> and the held form of a repair both ask
+    /// it, so the two never disagree on which delivery a call got.
+    /// </summary>
+    internal static (bool Tool, bool Wrapped, bool Refused) DeliveryOf(ChatRequest r, ResponseFormat f)
+    {
+        if (f.Delivery == Delivery.Format)
+        {
+            return (false, false, false);
+        }
+        var wrapped = !RootTypeIsObject(f.Schema);
+        var travels = !wrapped || !HoldsRef(f.Schema);
+        if (f.Delivery == Delivery.Tool)
+        {
+            return (travels, wrapped, !travels);
+        }
+        return (travels && AutoPicksTheTool(r), wrapped, false);
     }
 
     /// <summary>

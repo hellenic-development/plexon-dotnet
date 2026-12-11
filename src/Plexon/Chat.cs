@@ -419,6 +419,16 @@ public sealed class ResponseFormat
         return new ResponseFormat(name, copy, strict, skipCheck, delivery, compiled);
     }
 
+    /// <summary>
+    /// A new format with every field of this one and <see cref="Plexon.Delivery.Format"/>: the format
+    /// of a repair in the held form (the contract's B4). This one is not changed. The compiled schema
+    /// is shared, read once with <c>Volatile.Read</c>: another call on this
+    /// format may be compiling it at the same moment (with <see cref="SkipCheck"/>), and a copy that
+    /// misses it compiles its own on first use.
+    /// </summary>
+    internal ResponseFormat WithFormatDelivery() =>
+        new(Name, Schema, Strict, SkipCheck, Delivery.Format, Volatile.Read(ref _compiled));
+
     /// <summary>The start of every error text of a format the library refuses.</summary>
     internal const string InvalidSentence = "plexon: invalid response format";
 
@@ -585,7 +595,9 @@ public sealed class ChatRequest
     /// How many repair calls <see cref="Account.ChatAsync"/> and <see cref="ChatStream.CollectAsync"/>
     /// may send after an answer that misses its <see cref="ResponseFormat"/>'s schema and that the
     /// mends did not fix, 0 to 3. Zero, the default, sends none: the call reaches the server once.
-    /// Each repair call is charged like the first. Any other value is refused with
+    /// Each repair call is charged like the first, and each is built as
+    /// <see cref="PlexonSchemaMismatchException.BuildRepairRequest"/> builds it, in the form the latest
+    /// answer that missed calls for (<see cref="ChatResponse.FormatHeld"/>). Any other value is refused with
     /// <see cref="ArgumentOutOfRangeException"/> before sending. Above 0 the library builds the repairs
     /// from its own copy of the request, taken when the call starts, so a change to the request or to
     /// its message list after that does not change a repair.
@@ -686,7 +698,7 @@ public sealed class ChatRequest
             PersonaSystemPrompt = NullIfEmpty(Persona),
             PersonaName = NullIfEmpty(PersonaName),
             PersonaOverlayPrompt = NullIfEmpty(PersonaRules),
-            CustomSystemPrompts = NullIfEmpty(Instructions),
+            CustomSystemPrompts = answer is { Tool: true } ? AnswerSpec.WithAnswerInstruction(Instructions) : NullIfEmpty(Instructions),
             SystemInfo = SystemInfo,
             McpTools = tools,
             ToolChoice = toolChoice,
@@ -759,6 +771,18 @@ public sealed record ChatResponse
     /// </summary>
     [JsonPropertyName("context_window")]
     public int ContextWindow { get; init; }
+
+    /// <summary>
+    /// The server's word that the model that answered holds an answer to a schema while it writes
+    /// it, when the schema is sent as <c>response_format</c> with no tools. It is not a promise: an
+    /// answer cut short by the output limit still misses. The library reads it to choose the form of
+    /// a repair call (<see cref="PlexonSchemaMismatchException.BuildRepairRequest"/>). False when the
+    /// server does not say it. On a stream it arrives with the usage event that carries
+    /// <see cref="ContextWindow"/>.
+    /// </summary>
+    [JsonPropertyName("format_held")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FormatHeld { get; init; }
 
     /// <summary>
     /// The pages a turn with <see cref="WebTools"/> found or read, each address once, in the order

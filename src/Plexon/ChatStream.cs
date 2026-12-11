@@ -157,6 +157,9 @@ internal sealed class ChatFrame
     [JsonPropertyName("context_window")]
     public int ContextWindow { get; init; }
 
+    [JsonPropertyName("format_held")]
+    public bool FormatHeld { get; init; }
+
     [JsonPropertyName("web")]
     public WebUsage? Web { get; init; }
 
@@ -191,6 +194,7 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
     private Metered? _metered;
     private JsonElement? _reasoningItems;
     private int _contextWindow;
+    private bool _formatHeld;
     private WebUsage? _web;
 
     // _knowledge is the first knowledge event's usage, frozen: the event and every response share it.
@@ -295,6 +299,7 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
             Metered = _metered,
             ReasoningItems = _reasoningItems,
             ContextWindow = _contextWindow,
+            FormatHeld = _formatHeld,
             Sources = _sources is null ? null : [.. _sources],
             Citations = _citations is null ? null : [.. _citations],
             Web = _web,
@@ -443,6 +448,7 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
         _metered = whole.Metered;
         _reasoningItems = whole.ReasoningItems;
         _contextWindow = whole.ContextWindow;
+        _formatHeld = whole.FormatHeld;
         _web = whole.Web;
         _sources = whole.Sources is null ? null : [.. whole.Sources];
         _citations = whole.Citations is null ? null : [.. whole.Citations];
@@ -530,6 +536,10 @@ public sealed class ChatStream : PlexonStream<ChatEvent>
                 if (f.ContextWindow > 0)
                 {
                     _contextWindow = f.ContextWindow;
+                }
+                if (f.FormatHeld)
+                {
+                    _formatHeld = true;
                 }
                 if (f.Web is not null)
                 {
