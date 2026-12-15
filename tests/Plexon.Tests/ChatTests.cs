@@ -22,7 +22,6 @@ public class ChatTests
         """data:{"type":"content","content":"\"Crumb & K","tool_id":"","name":"","args":"","error":"","is_done":false}""",
         """data: {"type":"content","content":"ettle\"","tool_id":"","name":"","args":"","error":"","is_done":false}""",
         """data:{"type":"usage","content":"","tool_id":"","name":"","args":"","error":"","is_done":false,"usage":{"prompt_tokens":8796,"completion_tokens":23,"total_tokens":8819}}""",
-        """data:{"type":"service_tier","content":"","tool_id":"","name":"","args":"","error":"","is_done":false,"service_tier":"premium"}""",
         """data:{"type":"metered","content":"","tool_id":"","name":"","args":"","error":"","is_done":false,"metered":{"cost":0,"cost_microcredits":161760,"rate_card":"peak","included_used":0,"included_limit":0,"purchased":0,"pool":19732}}""",
         "data:[DONE]",
     ];
@@ -171,7 +170,6 @@ public class ChatTests
 
         var events = await All(s);
         Assert.Equal("\"Crumb & K|ettle\"", string.Join("|", events.Where(e => e.Type == ChatEventType.Content).Select(e => e.Text)));
-        // reasoning, content, content, usage, metered: service_tier is skipped
         Assert.Equal([ChatEventType.Reasoning, ChatEventType.Content, ChatEventType.Content, ChatEventType.Usage, ChatEventType.Metered], events.Select(e => e.Type));
         var resp = s.GetResponse();
         Assert.Equal("\"Crumb & Kettle\"", resp.Response);
@@ -181,6 +179,31 @@ public class ChatTests
         Assert.Equal(["alpha", "beta"], s.Marketplaces!);
         Assert.Equal(["alpha", "beta"], resp.Marketplaces!);
         Assert.True(fs.Last().Json().GetProperty("stream").GetBoolean());
+    }
+
+    // Go's TestChatStreamSkipsAFrameOfATypeItDoesNotKnow. A frame of a type the library does not
+    // know is skipped, and so is a member it does not know; older servers sent service_tier as
+    // both. A client may meet an older server or a frame added after its release, and the answer
+    // must still come out whole.
+    [Fact]
+    public async Task ChatStream_SkipsAFrameOfATypeItDoesNotKnow()
+    {
+        using var fs = new FakeServer();
+        fs.On(Route, FakeServer.Stream(
+            """data:{"type":"content","content":"\"Crumb & Kettle\"","is_done":false,"service_tier":"premium"}""",
+            """data:{"type":"usage","content":"","is_done":false,"usage":{"prompt_tokens":8796,"completion_tokens":23,"total_tokens":8819}}""",
+            """data:{"type":"service_tier","content":"","tool_id":"","name":"","args":"","error":"","is_done":false,"service_tier":"premium"}""",
+            """data:{"type":"metered","content":"","is_done":false,"metered":{"cost":0,"cost_microcredits":161760,"rate_card":"peak","included_used":0,"included_limit":0,"purchased":0,"pool":19732}}""",
+            "data:[DONE]"));
+        using var c = fs.NewClient(CompanyKey);
+        await using var s = await c.Account("cust-4821").ChatStreamAsync(new ChatRequest { Messages = [Message.UserText("Give me one name for a bakery.")] });
+
+        var events = await All(s);
+        Assert.Equal([ChatEventType.Content, ChatEventType.Usage, ChatEventType.Metered], events.Select(e => e.Type));
+        var resp = s.GetResponse();
+        Assert.Equal("\"Crumb & Kettle\"", resp.Response);
+        Assert.Equal(8819, resp.Usage!.TotalTokens);
+        Assert.Equal(19732, resp.Metered!.Pool);
     }
 
     // Go's TestChatStreamStripsAMarkerSplitAcrossPieces.
@@ -715,7 +738,7 @@ public class ChatTests
             var type = head.GetProperty("type").GetString()!;
             var content = head.TryGetProperty("content", out var ct) ? ct.GetString() : "";
             var reasoning = head.TryGetProperty("reasoning", out var rs) ? rs.GetString() : "";
-            if (type == "service_tier" || (type is "content" or "reasoning" && string.IsNullOrEmpty(content) && string.IsNullOrEmpty(reasoning)))
+            if (type is "content" or "reasoning" && string.IsNullOrEmpty(content) && string.IsNullOrEmpty(reasoning))
             {
                 continue;
             }

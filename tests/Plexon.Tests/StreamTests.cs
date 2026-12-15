@@ -21,7 +21,6 @@ public class StreamTests
         """data:{"type":"reasoning","content":"","reasoning":"A short name.","is_done":false}""",
         """data:{"type":"content","content":"\"Crumb & K","is_done":false}""",
         """data: {"type":"content","content":"ettle\"","is_done":false}""",
-        """data:{"type":"service_tier","content":"","service_tier":"premium"}""",
         "data:[DONE]",
     ];
 

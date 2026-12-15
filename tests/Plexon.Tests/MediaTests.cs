@@ -36,7 +36,7 @@ public class MediaTests
     {
         using var fs = new FakeServer();
         fs.On("POST /api/v1/image", FakeServer.Stream(
-            """data:{"type":"image_start","service_tier":"premium","resolution":"1K"}""",
+            """data:{"type":"image_start","resolution":"1K"}""",
             """data:{"type":"image_done","url":"https://cdn.example/p.png","revised_prompt":"A watercolour","size":"880x1184","metered":{"cost":3,"cost_microcredits":3447200,"rate_card":"flat","included_used":0,"included_limit":0,"purchased":0,"pool":19996}}""",
             "data:[DONE]"));
         using var c = fs.NewClient(CompanyKey);
@@ -106,7 +106,7 @@ public class MediaTests
     {
         using var fs = new FakeServer();
         fs.On("POST /api/v1/video", FakeServer.Stream(
-            """data:{"type":"video_start","service_tier":"premium","duration":6,"resolution":"768P","aspect_ratio":"16:9"}""",
+            """data:{"type":"video_start","duration":6,"resolution":"768P","aspect_ratio":"16:9"}""",
             """data:{"type":"video_progress","status":"Queued"}""",
             ": plexon-keepalive",
             """data:{"type":"video_progress","status":"Processing","elapsed_ms":10000}""",
@@ -172,7 +172,7 @@ public class MediaTests
         byte[] part1 = file[..40], part2 = file[40..90], part3 = file[90..];
         using var fs = new FakeServer();
         fs.On("POST /api/v1/music", FakeServer.Stream(
-            """data:{"type":"music_start","format":"wav","service_tier":"premium"}""",
+            """data:{"type":"music_start","format":"wav"}""",
             Audio("music_audio", 2, part2),
             Audio("music_audio", 1, part1),
             Audio("music_audio", 3, part3),
@@ -316,7 +316,7 @@ public class MediaTests
         using var fs = new FakeServer();
         fs.On("POST /api/v1/tts", FakeServer.Json(200, $$$"""
             {"success": true, "voice": "athena", "format": "mp3", "audio_base64": "{{{B64("ID3audio"u8.ToArray())}}}",
-             "characters": 53, "service_tier": "premium",
+             "characters": 53,
              "metered": {"cost": 1, "cost_microcredits": 508800, "rate_card": "flat", "included_used": 0, "included_limit": 0, "purchased": 0, "pool": 19991}}
             """, "X-Plexon-Marketplaces: alpha"));
         using var c = fs.NewClient(CompanyKey);
