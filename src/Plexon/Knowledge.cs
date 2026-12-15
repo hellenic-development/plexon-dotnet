@@ -511,6 +511,13 @@ public sealed record OpenAiImportResult
     public bool Done { get; init; }
 }
 
+/// <summary><c>{"removed":7}</c>, the answer of emptying a store.</summary>
+internal sealed class KnowledgeEmptiedWire
+{
+    [JsonPropertyName("removed")]
+    public int Removed { get; init; }
+}
+
 /// <summary>The knowledge store routes. They need a company key and are free.</summary>
 public sealed partial class PlexonClient
 {
@@ -637,6 +644,34 @@ public sealed partial class PlexonClient
     {
         var path = StorePath(id, nameof(id));
         await CallAsync(new PlexonRequest(HttpMethod.Delete, path), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Removes every document of a store and keeps the store: its id, slug, name, description and
+    /// aliases stay, so whatever names the store goes on finding it. It answers how many documents
+    /// went, failed ones included, and 0 for a store that was already empty. It is free and cannot
+    /// be undone.
+    /// </summary>
+    /// <remarks>
+    /// It is how a store's documents are replaced: empty it, then upload the new files with
+    /// <see cref="UploadKnowledgeDocumentAsync"/>. Until they are in, a search of the store finds
+    /// nothing new, and for up to a minute it can still return passages of the removed documents.
+    /// A store imported from OpenAI is an uploaded one afterwards: its
+    /// <see cref="KnowledgeStore.SourceKind"/> reads <see cref="KnowledgeSourceKind.Upload"/>. Its
+    /// aliases stay, the vector store's id among them, and while that alias is on the store a later
+    /// import of that vector store lands in the same store.
+    /// </remarks>
+    /// <param name="id">The store's id.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    /// <returns>The number of documents removed.</returns>
+    /// <exception cref="PlexonWrongKeyException">The client has a user key. Nothing is sent.</exception>
+    /// <exception cref="ArgumentException"><paramref name="id"/> is empty, <c>.</c> or <c>..</c>. Nothing is sent.</exception>
+    /// <exception cref="PlexonException">The server refused the call.</exception>
+    public async Task<int> EmptyKnowledgeStoreAsync(string id, CancellationToken cancellationToken = default)
+    {
+        var path = StorePath(id, nameof(id)) + "/empty";
+        var (emptied, _) = await CallAsync(new PlexonRequest(HttpMethod.Post, path), PlexonJsonContext.Default.KnowledgeEmptiedWire, cancellationToken).ConfigureAwait(false);
+        return emptied.Removed;
     }
 
     /// <summary>
@@ -905,6 +940,83 @@ public sealed partial class PlexonClient
         });
         var (result, _) = await CallAsync(new PlexonRequest(HttpMethod.Post, KnowledgePath + "/import/openai") { Content = body }, PlexonJsonContext.Default.OpenAiImportResult, cancellationToken).ConfigureAwait(false);
         return result;
+    }
+
+    /// <summary>
+    /// Downloads every document of a store as one zip archive, written to
+    /// <paramref name="destination"/>. It is free.
+    /// <para>
+    /// A document you uploaded is in the archive byte for byte, in its folder and under its own
+    /// name, and a failed document is there too. A document that came through the OpenAI import is
+    /// the text OpenAI handed over, never the PDF or the Word file, so one whose name ends in
+    /// another format's extension gets <c>.txt</c> added (<c>price-list.pdf.txt</c>);
+    /// <c>handbook.md</c> keeps its name. A name Windows cannot hold is respelled with underscores
+    /// (<c>a:b.md</c> comes back as <c>a_b.md</c>), and of two names that differ only in case one
+    /// is numbered (<c>Notes-2.md</c>).
+    /// </para>
+    /// <para>
+    /// The archive can be as large as the store, and the library never holds it whole: each piece is
+    /// written to <paramref name="destination"/> as it arrives, from where that stream stands. The
+    /// call has no time limit of its own, so bound a download with the cancellation token. The
+    /// server ends one whose reader takes nothing for 30 seconds, or that needs more than 30
+    /// minutes in all.
+    /// </para>
+    /// <para>
+    /// A refusal is thrown before anything is written. <see cref="ErrorKey.KnowledgeStoreNotFound"/>
+    /// means the id is not one of your company's stores; a slug or an alias in its place answers
+    /// the same. The server runs two downloads at a time. A third waits up to 30 seconds for one to
+    /// end, then answers <see cref="ErrorKey.KnowledgeBusy"/>, which is retryable: try again in a
+    /// minute. A store emptied just as the download began answers the same key.
+    /// </para>
+    /// <para>
+    /// Once the first byte is out the server can no longer answer an error, so it cuts the
+    /// connection when a download breaks on the way, and the read here throws. A body that ends
+    /// quietly is checked for the end a zip has, and one without it throws an
+    /// <see cref="EndOfStreamException"/>. So a call that returns has written a whole archive.
+    /// After any exception, a cancelled token included, what reached
+    /// <paramref name="destination"/> is not one: discard it and download again.
+    /// </para>
+    /// <para>
+    /// An exception of <paramref name="destination"/>'s own, a full disk or a closed stream, is
+    /// thrown as it is.
+    /// </para>
+    /// </summary>
+    /// <param name="storeId">The store's id.</param>
+    /// <param name="destination">Where the archive goes. It is neither moved nor disposed.</param>
+    /// <param name="cancellationToken">Cancels the download.</param>
+    /// <returns>How many bytes were written to <paramref name="destination"/>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="destination"/> is null. Nothing is sent.</exception>
+    /// <exception cref="PlexonWrongKeyException">The client has a user key. Nothing is sent.</exception>
+    /// <exception cref="ArgumentException">The store id is empty, <c>.</c> or <c>..</c>. Nothing is sent.</exception>
+    /// <exception cref="PlexonException">The server refused the download. Nothing was written.</exception>
+    /// <exception cref="IOException">
+    /// The download broke after it began. What <paramref name="destination"/> holds is not a whole
+    /// archive.
+    /// </exception>
+    /// <exception cref="EndOfStreamException">
+    /// The body ended quietly before the archive's end. Every byte that came is in
+    /// <paramref name="destination"/>.
+    /// </exception>
+    /// <exception cref="HttpRequestException">The server could not be reached.</exception>
+    public async Task<long> DownloadKnowledgeStoreAsync(string storeId, Stream destination, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        var path = StorePath(storeId, nameof(storeId)) + "/documents.zip";
+        var request = new PlexonRequest(HttpMethod.Get, path);
+        // The answer is a zip; a refusal is still the JSON error body.
+        request.Headers["Accept"] = "application/zip, application/json";
+        // SendAsync answers when the headers have arrived and reads a refusal's body itself. The
+        // archive is read here, with no timeout on the client to cut a long one.
+        using var resp = await SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var tail = new ZipTail();
+        var written = await Media.CopyBodyAsync(resp.Content, destination, cancellationToken, tail).ConfigureAwait(false);
+        // The server's cut fails the read above. Something on the way can still turn it into a
+        // quiet end, and then only the archive can say it is short.
+        if (!tail.Whole)
+        {
+            throw new EndOfStreamException("plexon: download " + path + ": the archive stopped before its end");
+        }
+        return written;
     }
 }
 

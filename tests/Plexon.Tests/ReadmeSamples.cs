@@ -439,6 +439,18 @@ internal static class ReadmeSamples
         Console.WriteLine($"{doc.Id} {doc.Status} {doc.Passages} {doc.Unchanged}");
     }
 
+    // Replacing a store's documents.
+    private static async Task KnowledgeReplace(PlexonClient client, KnowledgeStore store, CancellationToken ct)
+    {
+        var removed = await client.EmptyKnowledgeStoreAsync(store.Id, ct);
+        Console.WriteLine($"{removed} documents removed");
+        foreach (var name in new[] { "handbook.md", "price-list.pdf" })
+        {
+            await using var file = File.OpenRead(name);
+            await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload { File = file, FileName = name }, ct);
+        }
+    }
+
     // When an upload is refused.
     private static async Task KnowledgeNotUtf8(PlexonClient client, KnowledgeStore store, CancellationToken ct)
     {
@@ -481,6 +493,14 @@ internal static class ReadmeSamples
             res = await client.ImportOpenAiVectorStoreAsync(import, ct); // picks up where the last run stopped
         }
         Console.WriteLine($"{res.Imported} {res.Skipped} {res.Failed.Count} {res.RemovedUpstream}");
+    }
+
+    // Downloading a store.
+    private static async Task KnowledgeDownload(PlexonClient client, KnowledgeStore store, CancellationToken ct)
+    {
+        await using var zip = File.Create("kayak-club.zip");
+        var bytes = await client.DownloadKnowledgeStoreAsync(store.Id, zip, ct);
+        Console.WriteLine($"{bytes} bytes");
     }
 
     // Searching and reading.

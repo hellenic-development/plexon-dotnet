@@ -334,7 +334,25 @@ The library streams the file from where the stream stands. A stream that can see
 
 When the name says nothing about the content, such as `README` or `notes.log`, set `MediaType = "text/plain"`. A PDF, a Word file or a workbook is read by its content under a name whose extension the server does not know, or under no extension, when `MediaType` is empty.
 
-`GetKnowledgeStoresAsync` lists the stores, with what your company stores and its limit (`UsedBytes`, `CapBytes`). `GetKnowledgeStoreAsync(id)` reads one store with its documents, failed ones included. `UpdateKnowledgeStoreAsync` changes what its `KnowledgeStoreChange` names and keeps the rest: `Aliases(...)` replaces the whole list and `NoAliases()` empties it. `RenameKnowledgeStoreAsync` changes the name alone. `DeleteKnowledgeDocumentAsync` and `DeleteKnowledgeStoreAsync` cannot be undone. These calls name a store by its id only; a slug or an alias in their place answers `ErrorKey.KnowledgeStoreNotFound`.
+`GetKnowledgeStoresAsync` lists the stores, with what your company stores and its limit (`UsedBytes`, `CapBytes`). `GetKnowledgeStoreAsync(id)` reads one store with its documents, failed ones included. `UpdateKnowledgeStoreAsync` changes what its `KnowledgeStoreChange` names and keeps the rest: `Aliases(...)` replaces the whole list and `NoAliases()` empties it. `RenameKnowledgeStoreAsync` changes the name alone. `DownloadKnowledgeStoreAsync` writes every document of a store to a stream as one zip ([Downloading a store](#downloading-a-store)). `EmptyKnowledgeStoreAsync`, `DeleteKnowledgeDocumentAsync` and `DeleteKnowledgeStoreAsync` cannot be undone. These calls name a store by its id only; a slug or an alias in their place answers `ErrorKey.KnowledgeStoreNotFound`.
+
+### Replacing a store's documents
+
+`EmptyKnowledgeStoreAsync` removes every document of a store and keeps the store. Its id, slug and aliases stay, so the code that names the store needs no change. Empty it, then upload the new files:
+
+```csharp
+var removed = await client.EmptyKnowledgeStoreAsync(store.Id, ct);
+Console.WriteLine($"{removed} documents removed");
+foreach (var name in new[] { "handbook.md", "price-list.pdf" })
+{
+    await using var file = File.OpenRead(name);
+    await client.UploadKnowledgeDocumentAsync(store.Id, new KnowledgeUpload { File = file, FileName = name }, ct);
+}
+```
+
+The count includes failed documents, and a store that was already empty answers 0. Emptying is one step on the server and cannot be undone. Until the uploads are in, a search of the store finds nothing new, and for up to a minute it can still return passages of the removed documents, so pick a quiet moment. A store that came from the OpenAI import is an uploaded one afterwards (`SourceKind` reads `KnowledgeSourceKind.Upload`). It keeps the vector store's id as an alias, and while that alias is on the store a later `ImportOpenAiVectorStoreAsync` of that vector store lands in the same store.
+
+To replace one document and keep the rest, upload a file with the same folder and name. It takes the old one's place and keeps its id.
 
 ### When an upload is refused
 
@@ -388,6 +406,20 @@ Console.WriteLine($"{res.Imported} {res.Skipped} {res.Failed.Count} {res.Removed
 ```
 
 The OpenAI key is used for that one run and kept nowhere. The vector store's id becomes an alias of the new store, so code that named the vector store can go on naming it. A second import of the same vector store is a sync: files the store already holds are skipped and new ones added, and with `Prune` the documents whose file is gone from OpenAI are deleted. After a change of Plexon's reader the first sync reads every file again and counts it as imported; the one after it skips them. Documents you uploaded yourself are never touched. A run has 10 minutes. Files that could not be stored are in `Failed`, each with a sentence. `Done == false` has two causes, and neither is an exception. The 10 minutes ran out: call again and it picks up the rest (`Store` can be null then). Or a limit stopped it, your company's storage, the store's size or its 10,000 documents: the reason is the last entry of `Failed`, and every later run stops at the same file until you make room. That is why the loop above ends when a run stored nothing.
+
+### Downloading a store
+
+```csharp
+await using var zip = File.Create("kayak-club.zip");
+var bytes = await client.DownloadKnowledgeStoreAsync(store.Id, zip, ct);
+Console.WriteLine($"{bytes} bytes");
+```
+
+The zip holds every document of the store. A document you uploaded is in it byte for byte, in its folder and under its own name, and a failed one is there too. A document that came through the OpenAI import is the text OpenAI handed over, never the PDF or the Word file. An imported document whose name ends in another format's extension gets `.txt` added (`price-list.pdf.txt`); `handbook.md` keeps its name. A name Windows cannot hold is respelled with underscores (`a:b.md` comes back as `a_b.md`), and of two names that differ only in case one is numbered (`Notes-2.md`).
+
+The archive can be as large as the store. The library writes each piece to your stream as it arrives and never holds the whole archive in memory. It writes from where the stream stands and leaves it open. The call has no time limit of its own, so bound it with the cancellation token. The server ends a download whose reader takes nothing for 30 seconds, or that needs more than 30 minutes in all.
+
+A refusal is a `PlexonException`, thrown before anything is written. The server runs two downloads at a time: a third waits up to 30 seconds for one to end, then answers `ErrorKey.KnowledgeBusy`. Try again in a minute. Once the first byte is out the server can no longer answer an error, so a download that breaks on the way throws an `IOException` and not a `PlexonException`. One that stopped quietly on the way throws too: the library checks the end a zip has before it returns, and an archive without it is an `EndOfStreamException`, which is an `IOException`. So a call that returns has written a whole archive. After any exception, a cancelled token included, the file is not one. Delete it and download again.
 
 ### Searching and reading
 
@@ -469,7 +501,7 @@ A repair request carries no `Knowledge`, whether `MaxRepairCalls` sends it or yo
 
 ### What it costs, and what Plexon keeps
 
-Managing stores, uploading and importing are free. Each search or read that was served costs 0.1 credit, a search that found nothing included, and the account the call was made for pays it. A refusal costs nothing. Unlike the other hosted tools, the answer says its fee: `Metered.CostMicrocredits`, 100,000 for 0.1 credit. That `Metered` is a `KnowledgeMetered` with that one member, not the `Metered` of a chat answer.
+Managing stores, uploading, importing and downloading are free. Each search or read that was served costs 0.1 credit, a search that found nothing included, and the account the call was made for pays it. A refusal costs nothing. Unlike the other hosted tools, the answer says its fee: `Metered.CostMicrocredits`, 100,000 for 0.1 credit. That `Metered` is a `KnowledgeMetered` with that one member, not the `Metered` of a chat answer.
 
 Everything here takes a company key. The library refuses a store call on a user key before sending it. The two tools answer a user key on a pay as you go plan with a free refusal, and a user key on another plan is turned away before the tool with `feature_not_included` (403).
 

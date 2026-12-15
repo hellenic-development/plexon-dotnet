@@ -99,7 +99,20 @@ public static class Media
             }
             throw new HttpRequestException("plexon: download: the link answered " + status, null, resp.StatusCode);
         }
-        var body = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        return await CopyBodyAsync(resp.Content, destination, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Copies the body of a response whose headers alone were read to <paramref name="destination"/>,
+    /// one buffer at a time, so a large body is never held whole. It answers how many bytes it
+    /// wrote. The destination is written from where it stands and is neither moved nor disposed. A
+    /// read or a write that fails is thrown as it is, with the bytes before it already written.
+    /// A <paramref name="tail"/> is shown each piece once it is written, for the caller that has to
+    /// judge the body by how it ends.
+    /// </summary>
+    internal static async Task<long> CopyBodyAsync(HttpContent content, Stream destination, CancellationToken cancellationToken, ZipTail? tail = null)
+    {
+        var body = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await using (body.ConfigureAwait(false))
         {
             var buffer = new byte[81920];
@@ -108,6 +121,7 @@ public static class Media
             while ((n = await body.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
             {
                 await destination.WriteAsync(buffer.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
+                tail?.Add(buffer.AsSpan(0, n));
                 total += n;
             }
             return total;

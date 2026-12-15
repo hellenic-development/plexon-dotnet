@@ -85,6 +85,7 @@ namespace Plexon;
 [JsonSerializable(typeof(Knowledge))]
 [JsonSerializable(typeof(KnowledgeDocument))]
 [JsonSerializable(typeof(KnowledgeStoreDetail))]
+[JsonSerializable(typeof(KnowledgeEmptiedWire))]
 [JsonSerializable(typeof(OpenAiImportFailure))]
 [JsonSerializable(typeof(OpenAiImportResult))]
 [JsonSerializable(typeof(KnowledgeMetered))]

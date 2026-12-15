@@ -1,4 +1,8 @@
+using System.Buffers.Binary;
 using System.Globalization;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -385,8 +389,10 @@ public sealed class KnowledgeTests
             ["rename"] = () => c.RenameKnowledgeStoreAsync("s1", "B"),
             ["delete"] = () => c.DeleteKnowledgeStoreAsync("s1"),
             ["upload"] = () => c.UploadKnowledgeDocumentAsync("s1", Upload()),
+            ["empty"] = () => c.EmptyKnowledgeStoreAsync("s1"),
             ["delete document"] = () => c.DeleteKnowledgeDocumentAsync("s1", "d1"),
             ["import"] = () => c.ImportOpenAiVectorStoreAsync(new OpenAiImport { ApiKey = "k", VectorStoreId = "vs_1" }),
+            ["download"] = () => c.DownloadKnowledgeStoreAsync("s1", Stream.Null),
         };
         foreach (var (name, call) in calls)
         {
@@ -410,10 +416,13 @@ public sealed class KnowledgeTests
             ["rename"] = () => c.RenameKnowledgeStoreAsync("", "B"),
             ["delete"] = () => c.DeleteKnowledgeStoreAsync(""),
             ["upload"] = () => c.UploadKnowledgeDocumentAsync("", Upload()),
+            ["empty"] = () => c.EmptyKnowledgeStoreAsync(""),
             ["delete document, no store"] = () => c.DeleteKnowledgeDocumentAsync("", "d1"),
             ["delete document, no document"] = () => c.DeleteKnowledgeDocumentAsync("s1", ""),
             ["create, no name"] = () => c.CreateKnowledgeStoreAsync(""),
             ["rename, no name"] = () => c.RenameKnowledgeStoreAsync("s1", ""),
+            ["download"] = () => c.DownloadKnowledgeStoreAsync("", Stream.Null),
+            ["download, no destination"] = () => c.DownloadKnowledgeStoreAsync("s1", null!),
         };
         foreach (var (name, call) in calls)
         {
@@ -435,6 +444,8 @@ public sealed class KnowledgeTests
         fs.On("DELETE " + KnowledgePath + "/stores/a%2Fb%20c", FakeServer.Json(204, ""));
         fs.On("POST " + KnowledgePath + "/stores/a%2Fb%20c/documents", FakeServer.Json(201, KnowledgeGolden("document")));
         fs.On("DELETE " + KnowledgePath + "/stores/a%2Fb%20c/documents/d%3F1", FakeServer.Json(204, ""));
+        fs.On("POST " + KnowledgePath + "/stores/a%2Fb%20c/empty", FakeServer.Json(200, """{"removed":0}"""));
+        fs.On("GET " + KnowledgePath + "/stores/a%2Fb%20c/documents.zip", Archive(async w => await w.WriteAsync(ArchiveBytes(100))));
         using var c = fs.NewClient(CompanyKey);
 
         await c.GetKnowledgeStoreAsync("a/b c");
@@ -442,6 +453,8 @@ public sealed class KnowledgeTests
         await c.DeleteKnowledgeStoreAsync("a/b c");
         await c.UploadKnowledgeDocumentAsync("a/b c", Upload());
         await c.DeleteKnowledgeDocumentAsync("a/b c", "d?1");
+        await c.EmptyKnowledgeStoreAsync("a/b c");
+        await c.DownloadKnowledgeStoreAsync("a/b c", Stream.Null);
 
         string[] want =
         [
@@ -450,6 +463,8 @@ public sealed class KnowledgeTests
             "DELETE " + KnowledgePath + "/stores/a%2Fb%20c",
             "POST " + KnowledgePath + "/stores/a%2Fb%20c/documents",
             "DELETE " + KnowledgePath + "/stores/a%2Fb%20c/documents/d%3F1",
+            "POST " + KnowledgePath + "/stores/a%2Fb%20c/empty",
+            "GET " + KnowledgePath + "/stores/a%2Fb%20c/documents.zip",
         ];
         Assert.Equal(want, fs.Requests.Select(r => r.Method + " " + r.Uri.AbsolutePath));
         Assert.All(fs.Requests, r => Assert.Equal("", r.Query));
@@ -553,6 +568,28 @@ public sealed class KnowledgeTests
         Assert.IsNotType<PlexonWrongKeyException>(e);
         Assert.Contains("name", e.Message);
         Assert.Empty(fs.Requests);
+    }
+
+    // Go's TestKnowledgeEmptyStore: a POST with no body, answering the count the server gives.
+    [Fact]
+    public async Task EmptyStore()
+    {
+        using var fs = new FakeServer();
+        fs.On("POST " + KnowledgePath + "/stores/s1/empty", FakeServer.Json(200, """{"removed":7}"""));
+        fs.On("POST " + KnowledgePath + "/stores/s2/empty", FakeServer.Json(200, """{"removed":0}"""));
+        fs.On("POST " + KnowledgePath + "/stores/s3/empty", FakeServer.Error(404, "knowledge_store_not_found", "That knowledge store does not exist."));
+        using var c = fs.NewClient(CompanyKey);
+
+        Assert.Equal(7, await c.EmptyKnowledgeStoreAsync("s1"));
+        var r = fs.Last();
+        Assert.Equal("POST", r.Method);
+        Assert.Equal(KnowledgePath + "/stores/s1/empty", r.Path);
+        Assert.Empty(r.Body);
+
+        Assert.Equal(0, await c.EmptyKnowledgeStoreAsync("s2"));
+
+        var e = await Assert.ThrowsAsync<PlexonException>(() => c.EmptyKnowledgeStoreAsync("s3"));
+        Assert.Equal(ErrorKey.KnowledgeStoreNotFound, e.Key);
     }
 
     // Go's TestKnowledgeNotFoundIsTyped.
@@ -1276,6 +1313,535 @@ public sealed class KnowledgeTests
             KnowledgeStoreStatus.Ready, KnowledgeDocumentStatus.Ready, KnowledgeDocumentStatus.Failed,
         ];
         Assert.Equal(["upload", "openai", "marketplace", "ready", "ready", "failed"], got);
+    }
+
+    // --- download -------------------------------------------------------------
+
+    private const string DownloadRoute = "GET " + KnowledgePath + "/stores/s1/documents.zip";
+
+    /// <summary>
+    /// The server's answer to a download: a zip written piece by piece, with no Content-Length. An
+    /// exception the writer throws is a connection cut on the way.
+    /// </summary>
+    private static Script Archive(Func<BodyWriter, Task> write) =>
+        FakeServer.Body(200, "application/zip", write, "Content-Disposition: attachment; filename=\"kayak-club.zip\"");
+
+    /// <summary>
+    /// Bytes that are no text (every value, zero and 0xFF too) and that end the way a whole zip
+    /// does: with an end record that says its directory stops right where the record starts.
+    /// </summary>
+    private static byte[] ArchiveBytes(int length)
+    {
+        var bytes = new byte[length];
+        for (var i = 0; i < length; i++)
+        {
+            bytes[i] = (byte)((i * 31) + (i >> 8));
+        }
+        var end = bytes.AsSpan(length - 22);
+        end.Clear();
+        BinaryPrimitives.WriteUInt32LittleEndian(end, 0x06054b50);
+        BinaryPrimitives.WriteUInt32LittleEndian(end[16..], (uint)(length - 22));
+        return bytes;
+    }
+
+    /// <summary>
+    /// A stream to download into. It keeps what is written to it and records how it was used: the
+    /// size of each write, every move of its position, and whether it was closed.
+    /// </summary>
+    private sealed class Destination(params byte[] held) : Stream
+    {
+        private readonly MemoryStream _kept = Holding(held);
+        private readonly TaskCompletionSource _firstWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Everything the stream holds: what it was made with, then what was written.</summary>
+        public byte[] Bytes => _kept.ToArray();
+
+        /// <summary>The size of each write, in order.</summary>
+        public List<int> Writes { get; } = [];
+
+        /// <summary>How many times the position or the length was set.</summary>
+        public int Moves { get; private set; }
+
+        public bool Closed { get; private set; }
+
+        /// <summary>Ends when the first write has arrived.</summary>
+        public Task FirstWrite => _firstWrite.Task;
+
+        public override bool CanRead => false;
+
+        public override bool CanSeek => true;
+
+        public override bool CanWrite => !Closed;
+
+        public override long Length => _kept.Length;
+
+        public override long Position
+        {
+            get => Length;
+            set => Moves++;
+        }
+
+        private static MemoryStream Holding(byte[] held)
+        {
+            var kept = new MemoryStream();
+            kept.Write(held);
+            return kept;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => Keep(buffer.AsSpan(offset, count));
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Keep(buffer.AsSpan(offset, count));
+            return Task.CompletedTask;
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Keep(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        private void Keep(ReadOnlySpan<byte> bytes)
+        {
+            ObjectDisposedException.ThrowIf(Closed, this);
+            _kept.Write(bytes);
+            Writes.Add(bytes.Length);
+            _firstWrite.TrySetResult();
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            Moves++;
+            return Length;
+        }
+
+        public override void SetLength(long value) => Moves++;
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            Closed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    // Go's TestKnowledgeDownloadWritesTheArchive. The request of a download, and its body copied
+    // as it is into a stream the caller still owns afterwards.
+    [Fact]
+    public async Task DownloadSendsTheRequestAndCopiesTheBody()
+    {
+        using var fs = new FakeServer();
+        // Larger than one buffer of the copy, so the count and the bytes cover several reads.
+        var zip = ArchiveBytes(300_000);
+        fs.On(DownloadRoute, Archive(async w =>
+        {
+            await w.WriteAsync(zip[..100_000]);
+            await w.WriteAsync(zip[100_000..]);
+        }));
+        using var c = fs.NewClient(CompanyKey);
+
+        var dest = new Destination(1, 2, 3);
+        var n = await c.DownloadKnowledgeStoreAsync("s1", dest);
+
+        Assert.Equal(zip.Length, n);
+        // The archive follows what the stream already held: it is written from where the stream stands.
+        byte[] want = [1, 2, 3, .. zip];
+        Assert.Equal(want, dest.Bytes);
+        Assert.Equal(0, dest.Moves);
+        // Still open: the caller goes on writing.
+        Assert.False(dest.Closed);
+        dest.WriteByte(9);
+
+        var r = fs.Last();
+        Assert.Equal("GET", r.Method);
+        Assert.Equal(KnowledgePath + "/stores/s1/documents.zip", r.Path);
+        Assert.Equal("", r.Query);
+        Assert.Equal("Bearer " + CompanyKey, r.Header("Authorization"));
+        Assert.Null(r.Header("X-Plexon-Handle"));
+        Assert.Equal("application/zip, application/json", r.Header("Accept"));
+        Assert.Empty(r.Body);
+        Assert.Single(fs.Requests);
+    }
+
+    // Go's TestKnowledgeDownloadRefusalIsTypedAndWritesNothing. A refusal comes before the first
+    // byte, as the server's error body: it is the same PlexonException as on every other store
+    // call, and the destination is left as it was.
+    [Theory]
+    [InlineData(503, ErrorKey.KnowledgeBusy, "The server is reading other documents. Try again in a minute.", true)]
+    [InlineData(404, ErrorKey.KnowledgeStoreNotFound, "That knowledge store does not exist.", false)]
+    public async Task DownloadRefusalIsTypedAndWritesNothing(int status, string key, string sentence, bool retryable)
+    {
+        using var fs = new FakeServer();
+        fs.On(DownloadRoute, FakeServer.Error(status, key, sentence));
+        using var c = fs.NewClient(CompanyKey);
+
+        var dest = new Destination();
+        var e = await Assert.ThrowsAsync<PlexonException>(() => c.DownloadKnowledgeStoreAsync("s1", dest));
+        Assert.Equal(status, e.Status);
+        Assert.Equal(key, e.Key);
+        Assert.Equal(sentence, e.Message);
+        Assert.Equal(retryable, e.Retryable);
+        Assert.Empty(dest.Writes);
+        Assert.Empty(dest.Bytes);
+        Assert.Equal(0, dest.Moves);
+        Assert.False(dest.Closed);
+    }
+
+    // Go's TestKnowledgeDownloadCutShortIsAnError. After the first byte the server cannot answer
+    // an error any more, so it cuts the connection and the read fails. The failure reaches the caller as it is, like any other
+    // transport failure of a store call: what the destination holds by then is not a whole archive.
+    [Fact]
+    public async Task DownloadCutMidwayThrows()
+    {
+        using var fs = new FakeServer();
+        var zip = ArchiveBytes(5000);
+        fs.On(DownloadRoute, Archive(async w =>
+        {
+            await w.WriteAsync(zip[..2000]);
+            throw new IOException("fakeserver: the connection was dropped");
+        }));
+        using var c = fs.NewClient(CompanyKey);
+
+        var dest = new Destination();
+        var e = await Assert.ThrowsAsync<IOException>(() => c.DownloadKnowledgeStoreAsync("s1", dest));
+        Assert.Contains("ended prematurely", e.Message, StringComparison.Ordinal);
+        Assert.Equal(zip[..2000], dest.Bytes);
+        Assert.False(dest.Closed);
+    }
+
+    // Go's TestKnowledgeDownloadCutShortIsAnError once more, on a real connection and through the
+    // handler the library makes for itself. The server here writes one chunk, waits until it is in the destination, then closes
+    // the connection with no closing chunk, which is how a download that broke on the way ends.
+    [Fact]
+    public async Task DownloadCutOnARealConnectionThrows()
+    {
+        var zip = ArchiveBytes(2000);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var dest = new Destination();
+        var request = "";
+        var firstCameBeforeTheCut = false;
+        var server = Task.Run(async () =>
+        {
+            using var conn = await listener.AcceptTcpClientAsync();
+            var wire = conn.GetStream();
+            // The request has no body: it ends at the blank line.
+            var buffer = new byte[4096];
+            while (!request.Contains("\r\n\r\n", StringComparison.Ordinal))
+            {
+                var n = await wire.ReadAsync(buffer);
+                Assert.True(n > 0, "the client closed the connection before its request was whole");
+                request += Encoding.ASCII.GetString(buffer, 0, n);
+            }
+            await wire.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nTransfer-Encoding: chunked\r\n\r\n7d0\r\n"));
+            await wire.WriteAsync(zip);
+            await wire.WriteAsync("\r\n"u8.ToArray());
+            firstCameBeforeTheCut = await Task.WhenAny(dest.FirstWrite, Task.Delay(TimeSpan.FromSeconds(5))) == dest.FirstWrite;
+        });
+
+        using var c = new PlexonClient(CompanyKey, new PlexonClientOptions { BaseUrl = $"http://127.0.0.1:{port}" });
+        await Assert.ThrowsAnyAsync<IOException>(() => c.DownloadKnowledgeStoreAsync("s1", dest));
+        await server;
+
+        Assert.True(firstCameBeforeTheCut, "the chunk did not reach the destination while the connection was open");
+        Assert.Equal(zip, dest.Bytes);
+        Assert.False(dest.Closed);
+        Assert.StartsWith("GET " + KnowledgePath + "/stores/s1/documents.zip HTTP/1.1\r\n", request, StringComparison.Ordinal);
+        Assert.Contains("\r\nAuthorization: Bearer " + CompanyKey + "\r\n", request, StringComparison.Ordinal);
+        Assert.DoesNotContain("X-Plexon-Handle", request, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Go's TestKnowledgeDownloadWriterFailure. A destination that cannot take the bytes ends the
+    // download with its own exception, as it is.
+    [Fact]
+    public async Task DownloadDestinationFailureIsThrownAsItIs()
+    {
+        using var fs = new FakeServer();
+        var zip = ArchiveBytes(5000);
+        fs.On(DownloadRoute, Archive(async w => await w.WriteAsync(zip)));
+        using var c = fs.NewClient(CompanyKey);
+
+        // A stream over a fixed buffer of four bytes has no room for the archive, and cannot grow.
+        using var full = new MemoryStream(new byte[4]);
+        await Assert.ThrowsAsync<NotSupportedException>(() => c.DownloadKnowledgeStoreAsync("s1", full));
+    }
+
+    // No Go twin. A token cancelled while the body arrives ends the download with the cancellation.
+    [Fact]
+    public async Task DownloadCancelledMidwayThrows()
+    {
+        using var fs = new FakeServer();
+        var zip = ArchiveBytes(5000);
+        fs.On(DownloadRoute, Archive(async w =>
+        {
+            await w.WriteAsync(zip[..2000]);
+            await w.StallAsync(TimeSpan.FromSeconds(5));
+        }));
+        using var c = fs.NewClient(CompanyKey);
+
+        var dest = new Destination();
+        using var cts = new CancellationTokenSource();
+        var call = c.DownloadKnowledgeStoreAsync("s1", dest, cts.Token);
+        await dest.FirstWrite.WaitAsync(TimeSpan.FromSeconds(5));
+        await cts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        Assert.Equal(zip[..2000], dest.Bytes);
+        Assert.False(dest.Closed);
+    }
+
+    // No Go twin. A store can hold a gigabyte, so the body is never held whole: each piece goes to
+    // the destination as it arrives. The server here holds the rest back until the first piece is
+    // in the destination, which a call that reads the whole body before it writes never lets
+    // happen. HttpClient's own buffering runs above the fake's handler, so a send that waits for
+    // the whole content fails here too. The rest then comes as one megabyte in one chunk, and has
+    // to be handed over in pieces.
+    [Fact]
+    public async Task DownloadWritesEachPieceAsItArrives()
+    {
+        using var fs = new FakeServer();
+        var zip = ArchiveBytes(1000 + (1 << 20));
+        var dest = new Destination();
+        var firstCameBeforeTheRest = false;
+        fs.On(DownloadRoute, Archive(async w =>
+        {
+            await w.WriteAsync(zip[..1000]);
+            firstCameBeforeTheRest = await Task.WhenAny(dest.FirstWrite, Task.Delay(TimeSpan.FromSeconds(5))) == dest.FirstWrite;
+            await w.WriteAsync(zip[1000..]);
+        }));
+        using var c = fs.NewClient(CompanyKey);
+
+        var n = await c.DownloadKnowledgeStoreAsync("s1", dest);
+
+        Assert.True(firstCameBeforeTheRest, "nothing reached the destination while the body was still arriving: it was read whole first");
+        Assert.Equal(zip.Length, n);
+        Assert.Equal(zip, dest.Bytes);
+        Assert.Equal(1000, dest.Writes[0]);
+        Assert.True(dest.Writes.Max() <= 128 * 1024, $"the largest write is {dest.Writes.Max()} bytes: the megabyte was not handed over in pieces");
+    }
+
+    // --- the end of the archive -----------------------------------------------
+
+    /// <summary>
+    /// A zip made by the framework's own writer on a stream it can seek, so an entry's sizes are in
+    /// its header and nothing follows its bytes.
+    /// </summary>
+    private static byte[] ZipOf(Action<ZipArchive> fill)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            fill(zip);
+        }
+        return ms.ToArray();
+    }
+
+    private static void Put(ZipArchive zip, string name, byte[] bytes, CompressionLevel level)
+    {
+        using var entry = zip.CreateEntry(name, level).Open();
+        entry.Write(bytes);
+    }
+
+    /// <summary>The kayak club's archive: two pages.</summary>
+    private static byte[] KayakArchive() => ZipOf(zip =>
+    {
+        Put(zip, "launch.md", "# Launch\n\nCarry the kayak to the slipway."u8.ToArray(), CompressionLevel.Optimal);
+        Put(zip, "sessions/rota.md", "# Rota\n\nWeekends from nine."u8.ToArray(), CompressionLevel.Optimal);
+    });
+
+    /// <summary>
+    /// An archive that stopped right after a Word file stored as it is. A Word file is a zip, so
+    /// what came ends with an end record: the file's own, not the archive's.
+    /// </summary>
+    private static byte[] CutAfterAStoredZip()
+    {
+        var inner = KayakArchive();
+        var outer = ZipOf(zip => Put(zip, "report.docx", inner, CompressionLevel.NoCompression));
+        // The directory starts where the end record says. Everything before it is the entry.
+        var directory = (int)BinaryPrimitives.ReadUInt32LittleEndian(outer.AsSpan(outer.Length - 22 + 16));
+        var cut = outer[..directory];
+        Assert.Equal(inner, cut[^inner.Length..]);
+        return cut;
+    }
+
+    /// <summary>
+    /// The end of an archive too large for the end record's 32-bit fields: 100 bytes of entries,
+    /// the 64-bit end record, the locator that names where it starts, and the end record with
+    /// every field full.
+    /// </summary>
+    private static byte[] Zip64End(ulong locatorNames)
+    {
+        var b = new byte[100 + 56 + 20 + 22];
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(100), 0x06064b50);
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(156), 0x07064b50);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(164), locatorNames);
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(176), 0x06054b50);
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(186), 0xFFFF);
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(188), 0xFFFFFFFF);
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(192), 0xFFFFFFFF);
+        return b;
+    }
+
+    private static byte[] ShortBody(string shape)
+    {
+        var archive = KayakArchive();
+        switch (shape)
+        {
+            case "cut inside an entry":
+                return archive[..40];
+            case "cut by one byte":
+                return archive[..^1];
+            case "cut after a stored zip":
+                return CutAfterAStoredZip();
+            case "nothing at all":
+                return [];
+            case "64-bit, a locator with no record where it points":
+                return Zip64End(40);
+            case "64-bit fields and no locator":
+                var noLocator = Zip64End(100);
+                noLocator.AsSpan(156, 4).Clear();
+                return noLocator;
+            case "bytes after the end record":
+                return [.. archive, .. new byte[40]];
+            case "64-bit, a locator that points before what was kept":
+                // A file inside the archive that is a 64-bit zip itself counts from its own first
+                // byte, so its locator names a place before the kept tail.
+                return [.. new byte[70_000], .. Zip64End(100)];
+            default:
+                throw new ArgumentOutOfRangeException(nameof(shape), shape, "no such body");
+        }
+    }
+
+    private static byte[] WholeBody(string shape) => shape switch
+    {
+        "an empty store" => ZipOf(_ => { }),
+        "a comment" => ZipOf(zip => zip.Comment = "kayak club"),
+        "a stored zip inside, and the archive's own end after it" => ZipOf(zip => Put(zip, "report.docx", KayakArchive(), CompressionLevel.NoCompression)),
+        "larger than the kept tail" => ZipOf(zip => Put(zip, "scan.pdf", ArchiveBytes(300_000), CompressionLevel.NoCompression)),
+        "64-bit" => Zip64End(100),
+        "64-bit, larger than the kept tail" => [.. new byte[70_000], .. Zip64End(70_100)],
+        _ => throw new ArgumentOutOfRangeException(nameof(shape), shape, "no such body"),
+    };
+
+    /// <summary>Answers a download with body, in pieces, and ends it cleanly.</summary>
+    private static Script InPieces(byte[] body) => Archive(async w =>
+    {
+        for (var at = 0; at < body.Length; at += 50_000)
+        {
+            await w.WriteAsync(body[at..Math.Min(body.Length, at + 50_000)]);
+        }
+    });
+
+    // Go's TestKnowledgeDownloadQuietlyShortIsAnError. A body can end quietly and still be short:
+    // something between the server and the client may turn the server's cut into a clean end. A
+    // zip says for itself whether it is whole, so a call that returns has written a whole archive.
+    [Theory]
+    [InlineData("cut inside an entry")]
+    [InlineData("cut by one byte")]
+    [InlineData("cut after a stored zip")]
+    [InlineData("nothing at all")]
+    [InlineData("64-bit, a locator with no record where it points")]
+    [InlineData("64-bit fields and no locator")]
+    [InlineData("bytes after the end record")]
+    [InlineData("64-bit, a locator that points before what was kept")]
+    public async Task DownloadQuietlyShortThrows(string shape)
+    {
+        var body = ShortBody(shape);
+        using var fs = new FakeServer();
+        fs.On(DownloadRoute, InPieces(body));
+        using var c = fs.NewClient(CompanyKey);
+
+        var dest = new Destination();
+        var e = await Assert.ThrowsAsync<EndOfStreamException>(() => c.DownloadKnowledgeStoreAsync("s1", dest));
+        Assert.Equal("plexon: download " + KnowledgePath + "/stores/s1/documents.zip: the archive stopped before its end", e.Message);
+        // Every byte that came is in the destination: the caller decides what to do with the file.
+        Assert.Equal(body, dest.Bytes);
+        Assert.False(dest.Closed);
+    }
+
+    // Go's TestKnowledgeDownloadTakesEveryWholeArchive. Every shape a whole archive ends in is
+    // taken: an empty store's, one with a comment, one larger than the tail the check keeps, and a
+    // 64-bit one.
+    [Theory]
+    [InlineData("an empty store")]
+    [InlineData("a comment")]
+    [InlineData("a stored zip inside, and the archive's own end after it")]
+    [InlineData("larger than the kept tail")]
+    [InlineData("64-bit")]
+    [InlineData("64-bit, larger than the kept tail")]
+    public async Task DownloadTakesEveryWholeArchive(string shape)
+    {
+        var body = WholeBody(shape);
+        using var fs = new FakeServer();
+        fs.On(DownloadRoute, InPieces(body));
+        using var c = fs.NewClient(CompanyKey);
+
+        var dest = new Destination();
+        var n = await c.DownloadKnowledgeStoreAsync("s1", dest);
+        Assert.Equal(body.Length, n);
+        Assert.Equal(body, dest.Bytes);
+    }
+
+    /// <summary>The tail after body went by in pieces of one size.</summary>
+    private static ZipTail TailOf(byte[] body, int piece)
+    {
+        var tail = new ZipTail();
+        for (var at = 0; at < body.Length; at += piece)
+        {
+            tail.Add(body.AsSpan(at, Math.Min(piece, body.Length - at)));
+        }
+        return tail;
+    }
+
+    // Go's TestZipTailKeepsTheEndAcrossWrites. The end of an archive is found however the body
+    // was cut into pieces: a byte at a time, across the edge of what the tail keeps (65,577
+    // bytes), and in pieces larger than that. The archive is larger than the tail, so the tail
+    // has let go of its start and still knows where its own first byte stands.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(22)]
+    [InlineData(4096)]
+    [InlineData(65_576)]
+    [InlineData(65_577)]
+    [InlineData(65_578)]
+    [InlineData(100_000)]
+    [InlineData(1_000_000)]
+    public void ZipTailFindsTheEndHoweverThePiecesFall(int piece)
+    {
+        Assert.Equal(65_577, ZipTail.Size);
+        var large = ZipOf(zip => Put(zip, "scan.pdf", ArchiveBytes(300_000), CompressionLevel.NoCompression));
+        Assert.True(TailOf(large, piece).Whole, "a whole archive");
+        Assert.False(TailOf(large[..^1], piece).Whole, "an archive short of its last byte");
+        Assert.False(TailOf([.. large, 0], piece).Whole, "an archive with a byte after its end");
+        Assert.False(TailOf(CutAfterAStoredZip(), piece).Whole, "an archive that stopped after a stored zip");
+        Assert.True(TailOf(Zip64End(100), piece).Whole, "a 64-bit archive");
+        Assert.False(TailOf(Zip64End(40), piece).Whole, "a 64-bit archive whose locator points at no record");
+        Assert.True(TailOf([.. new byte[70_000], .. Zip64End(70_100)], piece).Whole, "a 64-bit archive larger than the tail");
+        Assert.False(TailOf([.. new byte[70_000], .. Zip64End(100)], piece).Whole, "a 64-bit locator that points before the tail");
+        Assert.False(TailOf([], piece).Whole, "nothing at all");
+    }
+
+    // No Go twin: Go's tail moves its bytes down on every write. This one keeps twice the tail
+    // and makes room only when that is full, and the bytes it keeps then must be the newest. The
+    // pieces here fill it to two bytes short, so the last twelve bytes make it move with the end
+    // record half in and half still to come.
+    [Fact]
+    public void ZipTailKeepsTheNewestBytesWhenItMakesRoom()
+    {
+        var body = ArchiveBytes((2 * ZipTail.Size) + 10);
+        var tail = new ZipTail();
+        tail.Add(body.AsSpan(0, ZipTail.Size - 1));
+        tail.Add(body.AsSpan(ZipTail.Size - 1, ZipTail.Size - 1));
+        tail.Add(body.AsSpan((2 * ZipTail.Size) - 2));
+        Assert.True(tail.Whole);
     }
 
     // --- the two tools --------------------------------------------------------

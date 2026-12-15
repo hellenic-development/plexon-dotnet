@@ -1451,6 +1451,7 @@ public class LiveTests(ITestOutputHelper output)
                 await Expect("read an unknown store", ErrorKey.KnowledgeStoreNotFound, () => c.GetKnowledgeStoreAsync(ghost, ct));
                 await Expect("upload to an unknown store", ErrorKey.KnowledgeStoreNotFound, () =>
                     c.UploadKnowledgeDocumentAsync(ghost, new KnowledgeUpload { File = new MemoryStream(Encoding.UTF8.GetBytes("# Nothing\n\nNo store holds this.\n")), FileName = "ghost.md" }, ct));
+                await Expect("empty an unknown store", ErrorKey.KnowledgeStoreNotFound, () => c.EmptyKnowledgeStoreAsync(ghost, ct));
                 await Expect("delete an unknown store", ErrorKey.KnowledgeStoreNotFound, () => c.DeleteKnowledgeStoreAsync(ghost, ct));
                 await Expect("delete an unknown document", ErrorKey.KnowledgeDocumentNotFound, () => c.DeleteKnowledgeDocumentAsync(store.Id, Guid.NewGuid().ToString(), ct));
             });
@@ -1638,6 +1639,30 @@ public class LiveTests(ITestOutputHelper output)
                     }
                 });
             }
+
+            // Last, the store is emptied: its documents go and the store stays, under the same id,
+            // slug and aliases. The finally deletes it.
+            await StepAsync("empty", async () =>
+            {
+                var ct = Within(TimeSpan.FromMinutes(2));
+                var before = await c.GetKnowledgeStoreAsync(store.Id, ct);
+                var removed = await Writing(c.EmptyKnowledgeStoreAsync(store.Id, ct));
+                if (removed == 0 || removed != before.Documents.Count)
+                {
+                    Errorf($"removed {removed} of {before.Documents.Count} documents");
+                }
+                var after = await c.GetKnowledgeStoreAsync(store.Id, ct);
+                if (after.Documents.Count != 0 || after.Store.Id != before.Store.Id || after.Store.Slug != before.Store.Slug
+                    || !after.Store.Aliases.SequenceEqual(before.Store.Aliases))
+                {
+                    Errorf($"the store after: {after.Store} with {after.Documents.Count} documents");
+                }
+                var again = await Writing(c.EmptyKnowledgeStoreAsync(store.Id, ct));
+                if (again != 0)
+                {
+                    Errorf($"a second time: removed {again}");
+                }
+            });
         }
         finally
         {
